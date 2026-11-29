@@ -1,10 +1,10 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { CSSProperties, KeyboardEvent, UIEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { FileClick, WorkspaceActive } from '@lengmoxxl/sdk';
 import type { TabRecord, UiContext } from '@lengmoxxl/sdk/channel';
 import { bindKeys, pressIn } from '@lengmoxxl/sdk/keys';
-import type { Commit, Comparison, Font, GitFile, History, Overview, Settings, Stage } from './shared';
+import type { Commit, Comparison, DiffUpdate, Font, GitFile, History, Overview, OverviewRead, Settings, Stage } from './shared';
 import './style.css';
 
 export const title = 'Git';
@@ -51,14 +51,14 @@ const openInEditor = (context: UiContext, machine: WorkspaceActive['machine'], p
 
 // The comparison as the resource the editor reads: git://<path>@<base>~<head>, the two sides named by revision or by
 // the index/worktree tokens, with the old name a rename gives carried for the old side.
-const comparisonUri = (root: string, comparison: Comparison): string => {
+const comparisonUri = (root: string, comparison: Comparison, deleted: boolean): string => {
   const path = absolute(root, comparison.path);
   const old = comparison.oldPath ? `?old=${absolute(root, comparison.oldPath)}` : '';
   const pair = comparison.source === 'commit' ? `${comparison.rev}^~${comparison.rev}`
     : comparison.source === 'staged' ? 'HEAD~:index'
     : comparison.source === 'untracked' ? ':empty~:worktree'
     : comparison.source === 'conflicted' ? ':ours~:worktree'
-    : `:index~${comparison.status === 'D' ? ':empty' : ':worktree'}`;
+    : `:index~${deleted ? ':empty' : ':worktree'}`;
   return `git://${path}@${pair}${old}`;
 };
 
@@ -154,23 +154,43 @@ let lastPane: 'history' | 'patch' = 'history';
 
 // The whole patch as a read-only vim view: a block cursor walks it with h/j/k/l, gg/G and a count, and Enter opens the
 // line it sits on in the editor.
-function DiffPreview({ context, terminal, root, comparison }: { context: UiContext; terminal: WorkspaceActive; root: string; comparison: Comparison }) {
-  const [patch, setPatch] = useState<string>();
+function DiffPreview({ context, machine, root, comparison }: { context: UiContext; machine: WorkspaceActive['machine']; root: string; comparison: Comparison }) {
+  const [patch, setPatch] = useState<PatchLine[]>();
   const [error, setError] = useState('');
+  const [watchError, setWatchError] = useState('');
   const [cursor, setCursor] = useState({ line: 0, col: 0 });
   const element = useRef<HTMLDivElement>(null);
   const count = useRef('');
   const pendingG = useRef(false);
+  const seatedCol = (line: PatchLine | undefined, col: number) => Math.min(col, Math.max(0, (line?.text.length ?? 1) - 1));
   useEffect(() => {
     let alive = true;
-    setPatch(undefined); setError(''); setCursor({ line: 0, col: 0 });
-    void context.ui.request<string>('diff', { terminal, root, comparison })
-      .then(value => { if (alive) setPatch(value); })
-      .catch((problem: Error) => { if (alive) setError(problem.message); });
-    return () => { alive = false; };
-  }, [context, terminal, root, comparison]);
-  const lines = useMemo(() => parsePatch(patch ?? ''), [patch]);
-  const showEditor = (path: string, line?: number) => openInEditor(context, terminal.machine, path, line);
+    setPatch(undefined); setError(''); setWatchError(''); setCursor({ line: 0, col: 0 });
+    count.current = ''; pendingG.current = false;
+    element.current?.scrollTo(0, 0);
+    const id = crypto.randomUUID();
+    const off = context.ui.subscribe<DiffUpdate>('diff-updated', update => {
+      if (update.id !== id) return;
+      setWatchError(update.watchError);
+      if (update.patch === undefined) { if (update.error !== undefined) setError(update.error); return; }
+      setError('');
+      const lines = parsePatch(update.patch);
+      setPatch(lines);
+      setCursor(cursor => {
+        const line = Math.min(cursor.line, Math.max(0, lines.length - 1));
+        const col = seatedCol(lines[line], cursor.col);
+        return line === cursor.line && col === cursor.col ? cursor : { line, col };
+      });
+    });
+    void context.ui.request('open-diff', { id, machine, root, comparison }).catch(problem => { if (alive) setError(problem.message); });
+    return () => {
+      alive = false;
+      off();
+      void context.ui.request('close-diff', id).catch(() => undefined);
+    };
+  }, [context, machine, root, comparison]);
+  const lines = patch ?? [];
+  const showEditor = (path: string, line?: number) => openInEditor(context, machine, path, line);
   // A freshly opened pane takes the keyboard.
   useEffect(() => {
     const node = element.current;
@@ -178,33 +198,42 @@ function DiffPreview({ context, terminal, root, comparison }: { context: UiConte
     // This mount effect runs before the list's focusin watcher is attached, so it records the pane itself.
     if (node && !(at instanceof HTMLElement && ['INPUT', 'TEXTAREA'].includes(at.tagName))) { lastPane = 'patch'; node.focus(); }
   }, []);
-  useEffect(() => { element.current?.querySelectorAll('.git-diff-line')[cursor.line]?.scrollIntoView({ block: 'nearest' }); }, [cursor.line, lines]);
-  const open = (at: number) => { const line = lines[at]; if (line?.newLine) showEditor(comparisonUri(root, comparison), line.newLine); };
-  const seatedCol = (line: number, col: number) => Math.min(col, Math.max(0, (lines[line]?.text.length ?? 1) - 1));
+  const open = (at: number) => {
+    const line = lines[at];
+    if (error || !line?.newLine) return;
+    const deleted = lines.some(line => line.kind === 'meta' && line.text.startsWith('deleted file mode ')) &&
+      !lines.some(line => line.kind === 'meta' && line.text.startsWith('new file mode '));
+    showEditor(comparisonUri(root, comparison, deleted), line.newLine);
+  };
+  const move = (line: number, col: number) => {
+    setCursor({ line, col: seatedCol(lines[line], col) });
+    if (line !== cursor.line) element.current?.querySelectorAll('.git-diff-line')[line]?.scrollIntoView({ block: 'nearest' });
+  };
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.target !== event.currentTarget) return;
+    if (event.target !== event.currentTarget || !lines.length) return;
     const key = event.key;
     if (/^[0-9]$/.test(key) && !(key === '0' && count.current === '')) { count.current += key; event.preventDefault(); return; }
     const step = Number(count.current) || 1;
     count.current = '';
-    if (key === 'g') { if (pendingG.current) { setCursor({ line: 0, col: 0 }); pendingG.current = false; } else pendingG.current = true; event.preventDefault(); return; }
+    if (key === 'g') { if (pendingG.current) { move(0, 0); pendingG.current = false; } else pendingG.current = true; event.preventDefault(); return; }
     pendingG.current = false;
     const last = lines.length - 1;
-    if (key === 'j') { setCursor(c => { const line = Math.min(last, c.line + step); return { line, col: seatedCol(line, c.col) }; }); event.preventDefault(); }
-    else if (key === 'k') { setCursor(c => { const line = Math.max(0, c.line - step); return { line, col: seatedCol(line, c.col) }; }); event.preventDefault(); }
-    else if (key === 'h') { setCursor(c => ({ ...c, col: Math.max(0, c.col - step) })); event.preventDefault(); }
-    else if (key === 'l') { setCursor(c => ({ ...c, col: seatedCol(c.line, c.col + step) })); event.preventDefault(); }
-    else if (key === 'G') { setCursor(c => ({ line: last, col: seatedCol(last, c.col) })); event.preventDefault(); }
+    if (key === 'j') { move(Math.min(last, cursor.line + step), cursor.col); event.preventDefault(); }
+    else if (key === 'k') { move(Math.max(0, cursor.line - step), cursor.col); event.preventDefault(); }
+    else if (key === 'h') { move(cursor.line, Math.max(0, cursor.col - step)); event.preventDefault(); }
+    else if (key === 'l') { move(cursor.line, cursor.col + step); event.preventDefault(); }
+    else if (key === 'G') { move(last, cursor.col); event.preventDefault(); }
     else if (key === 'Enter') { open(cursor.line); event.preventDefault(); }
   };
-  const col = seatedCol(cursor.line, cursor.col);
+  const col = seatedCol(lines[cursor.line], cursor.col);
   return <div className="git-diff" ref={element} tabIndex={0} onKeyDown={onKeyDown}>
     <div className="git-diff-head">
       <span className="git-diff-path" title={comparison.oldPath ? `${comparison.oldPath} → ${comparison.path}` : comparison.path}>{comparison.path}</span>
       <button className="git-diff-open" onClick={() => showEditor(absolute(root, comparison.path))}>打开文件</button>
     </div>
-    {error ? <div className="git-note" role="alert">{error}</div>
-      : patch === undefined ? <div className="git-note">正在读取…</div>
+    {watchError && watchError !== error && <div className="git-note" role="alert">无法监听改动：{watchError}</div>}
+    {error && <div className="git-note" role="alert">{error}</div>}
+    {patch === undefined ? !error && <div className="git-note">正在读取…</div>
       : !lines.length ? <div className="git-note">无改动</div>
       : lines.map((line, at) => {
           const active = at === cursor.line;
@@ -217,7 +246,7 @@ function DiffPreview({ context, terminal, root, comparison }: { context: UiConte
               before.setEnd(range.startContainer, range.startOffset);
               clicked = before.toString().length;
             }
-            setCursor({ line: at, col: seatedCol(at, clicked) });
+            setCursor({ line: at, col: seatedCol(line, clicked) });
             open(at);
           }}>
             {active ? <>{line.text.slice(0, col)}<span className="git-cursor">{line.text[col] ?? ' '}</span>{line.text.slice(col + 1)}</> : line.text || ' '}
@@ -258,20 +287,24 @@ function Repository({ context, terminal, activation, autoRefresh }: { context: U
     const read = (forced: boolean) => {
       if (!forced && busy.current) return;
       busy.current = true;
-      void context.ui.request<Overview>('overview', { terminal }).then(value => {
+      void context.ui.request<OverviewRead>('overview', { terminal }).then(value => {
         if (current !== generation.current) return;
+        if ('error' in value) {
+          lastRead.current = '';
+          setOverview(undefined);
+          setError(value.error);
+          return;
+        }
+        setError('');
         const text = JSON.stringify(value);
         if (!forced && text === lastRead.current) return;
         lastRead.current = text;
         if (repositoryRoot.current !== value.root) { setOpened(value.commits[0]?.sha ?? null); setComparison(null); }
         repositoryRoot.current = value.root;
         setOverview(value);
-        setError('');
       }).catch((error: Error) => {
         if (current !== generation.current) return;
-        // A read that failed has nothing to compare against, so the page is drawn again by the read that works.
-        lastRead.current = '';
-        setOverview(undefined); setError(error.message);
+        setError(error.message);
       })
         .finally(() => {
           busy.current = false;
@@ -418,7 +451,8 @@ function Repository({ context, terminal, activation, autoRefresh }: { context: U
         <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><path d="M12.8 6.2A5 5 0 1 0 13 9"/><path d="M13.2 3v3.4h-3.4"/></svg>
       </button>
     </header>
-    {error ? <div className="git-note" role="alert">{error}</div> : !overview ? <div className="git-note">正在读取 Git…</div>
+    {error && <div className="git-note" role="alert">{error}</div>}
+    {!overview ? !error && <div className="git-note">正在读取 Git…</div>
       : <div className="git-body" ref={body} data-rail={railShown ? 'shown' : 'hidden'} data-peek={railPeek ? '' : undefined} style={{ '--rail-width': `${railWidth}px` } as CSSProperties}>
         <div className="git-rail-wrap">
           <nav className="git-rail" aria-label="Git 改动与历史" onScroll={endReached} onWheel={endReached}
@@ -453,7 +487,7 @@ function Repository({ context, terminal, activation, autoRefresh }: { context: U
         </div>
         <div className="git-board">
           {comparison
-            ? <DiffPreview context={context} terminal={terminal} root={overview.root} comparison={comparison} />
+            ? <DiffPreview context={context} machine={terminal.machine} root={overview.root} comparison={comparison} />
             : <div className="git-note">选择文件查看改动，点击改动处跳转到文件</div>}
         </div>
       </div>}
@@ -465,7 +499,11 @@ function GitView({ context, activation, workspaceId, autoRefresh }: { context: U
   useEffect(() => {
     const off = context.global.subscribe<WorkspaceActive | null>('workspace:active', (value) => {
       if (workspaceId !== undefined && value !== null && value.workspaceId !== workspaceId) return;
-      setTerminal(previous => JSON.stringify(previous) === JSON.stringify(value) ? previous : value);
+      setTerminal(previous => {
+        if (JSON.stringify(previous) === JSON.stringify(value)) return previous;
+        if (previous && value && JSON.stringify(previous.machine) === JSON.stringify(value.machine)) return { ...value, machine: previous.machine };
+        return value;
+      });
     });
     void context.global.publish('workspace:query', null);
     return off;

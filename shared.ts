@@ -21,8 +21,12 @@ export interface Overview extends History {
   changes: Change[];
   truncated: boolean;
 }
+export type OverviewRead = Overview | { error: string };
 export type Comparison = GitFile & ({ source: Stage } | { source: 'commit'; rev: string })
 export interface OverviewRequest { terminal: WorkspaceActive }
 export interface HistoryRequest { terminal: WorkspaceActive; root: string; head: string; skip: number }
 export interface FilesRequest { terminal: WorkspaceActive; root: string; rev: string }
-export interface DiffRequest { terminal: WorkspaceActive; root: string; comparison: Comparison }
+export interface DiffRequest { id: string; machine: WorkspaceActive['machine']; root: string; comparison: Comparison }
+export type DiffUpdate = { id: string; watchError: string } & (
+  { patch: string; error?: never } | { error: string; patch?: never } | { patch?: never; error?: never }
+);

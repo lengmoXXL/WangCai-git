@@ -1,6 +1,8 @@
-import type { Commit, Comparison, FilesRequest, GitFile, History, HistoryRequest, Overview } from './shared';
+import { posix } from 'node:path';
+import type { MachineConnection } from '@lengmoxxl/sdk';
+import type { Commit, Comparison, FilesRequest, GitFile, History, HistoryRequest, Overview, OverviewRead } from './shared';
 
-export type RunGit = (cwd: string, args: string[]) => Promise<{ stdout: Buffer; stderr: string; code: number }>;
+export type RunGit = (cwd: string, args: string[], unset?: string[]) => Promise<{ stdout: Buffer; stderr: string; code: number }>;
 type Git = (args: string[]) => Promise<Buffer>;
 const logFormat = '%H%x00%an%x00%at%x00%D%x00%s';
 
@@ -25,9 +27,11 @@ const log = async (git: Git, head: string, skip = 0): Promise<History> => {
   return { commits: commits.slice(0, 50), hasMore: commits.length > 50 };
 };
 
-export async function readOverview(cwd: string, run: RunGit): Promise<Overview> {
+export async function readOverview(cwd: string, run: RunGit): Promise<OverviewRead> {
+  const location = await run(cwd, ['rev-parse', '--show-toplevel']);
+  if (location.code !== 0) return { error: location.stderr.trim() || `git rev-parse failed (${location.code})` };
+  const root = location.stdout.toString().replace(/\n$/, '');
   const git = gitOf(cwd, run);
-  const root = (await git(['rev-parse', '--show-toplevel'])).toString().replace(/\r?\n$/, '');
   const fields = (await git(['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all'])).toString().split('\0');
   const result: Overview = { root, branch: '', upstream: '', ahead: 0, behind: 0, head: '', changes: [], commits: [], hasMore: false, truncated: false };
   for (let i = 0; i < fields.length; i++) {
@@ -75,20 +79,177 @@ export async function readFiles(request: FilesRequest, run: RunGit): Promise<Git
   return files;
 }
 
+const patchPath = ({ path }: Comparison) => {
+  if (!path || path === '.' || path === '..' || path.startsWith('../') || path.includes('\0') || posix.isAbsolute(path) || path !== posix.normalize(path)) throw new Error('Invalid repository path');
+  return path;
+};
+
 // The change as the patch git itself prints: each source names the two sides git diff reads, so the preview is the
 // command's own output rather than a second diffing of the two texts.
-export async function readPatch(root: string, comparison: Comparison, run: RunGit): Promise<string> {
-  const path = comparison.path;
-  if (!path || path.includes('\0') || path.split('/').includes('..')) throw new Error('Invalid repository path');
+export async function readPatch(connection: MachineConnection, root: string, comparison: Comparison, run: RunGit): Promise<string> {
+  const path = patchPath(comparison);
   const args = comparison.source === 'commit' ? ['show', '--format=', revision(comparison.rev), '--', path]
     : comparison.source === 'staged' ? ['diff', '--cached', '-M', '--', path]
     : comparison.source === 'unstaged' ? ['diff', '-M', '--', path]
     : comparison.source === 'untracked' ? ['diff', '--no-index', '--', '/dev/null', path]
     : ['diff', '--ours', '--', path];
   const result = await run(root, args);
-  // --no-index exits 1 when the two files differ, which is the comparison's whole point.
-  if (result.code !== 0 && !(comparison.source === 'untracked' && result.code === 1)) {
-    throw new Error(result.stderr.trim() || `git ${args[0]} failed (${result.code})`);
+  if (result.code === 0) return result.stdout.toString();
+  const problem = result.stderr.trim();
+  if (comparison.source === 'untracked' && result.code === 1) {
+    // Git uses the same exit code for differences and for a path it cannot access.
+    if (result.stdout.length || !problem) return result.stdout.toString();
+    if (await connection.fs.stat(posix.join(root, path)).catch(() => undefined) === null) return '';
   }
-  return result.stdout.toString();
+  throw new Error(problem || `git ${args[0]} failed (${result.code})`);
+}
+
+export async function watchPatch(connection: MachineConnection, root: string, comparison: Comparison, run: RunGit, signal: AbortSignal, changed: (error?: string) => Promise<void>) {
+  const source = comparison.source;
+  const base = posix.resolve(root);
+  const path = posix.join(base, patchPath(comparison));
+  const withWorktreeIndex = source === 'unstaged' || source === 'conflicted';
+  const gitMarker = posix.join(base, '.git');
+  const moduleMarker = posix.join(path, '.git');
+  const directories = new Map<string, { names: Set<string>; recursive?: boolean }>();
+  const directoryOf = (path: string) => {
+    const directory = directories.get(path) ?? { names: new Set<string>() };
+    directories.set(path, directory);
+    return directory;
+  };
+  const observe = (path: string) => {
+    const parent = posix.dirname(path);
+    directoryOf(parent).names.add(path);
+    return parent;
+  };
+  const observePath = (path: string) => {
+    const boundary = posix.dirname(base);
+    for (let entry = path; entry !== boundary && entry !== '/'; ) entry = observe(entry);
+  };
+  const gitInputs = async (cwd: string, withHead: boolean, arm: () => Promise<void>, runInRepository = run) => {
+    const git = gitOf(cwd, runInRepository);
+    const names = withHead ? ['index', 'HEAD', 'packed-refs', 'refs', 'reftable'] : ['index'];
+    const inputs = await Promise.all(names.map(async name => {
+      const output = await git(['rev-parse', '--git-path', name]);
+      return [name, posix.resolve(cwd, output.toString().replace(/\n$/, ''))] as const;
+    }));
+    for (const [name, input] of inputs) {
+      observePath(input);
+      if (name === 'refs') directoryOf(input).recursive = true;
+      if (name === 'reftable') observePath(posix.join(input, 'tables.list'));
+    }
+    const index = inputs[0][1];
+    // Git writes a symlinked index through its target, while a retarget changes the alias itself.
+    await arm();
+    if (signal.aborted) return [index];
+    const resolved = await git(['rev-parse', '--path-format=absolute', '--git-path', 'index']);
+    const target = resolved.toString().replace(/\n$/, '');
+    if (!posix.isAbsolute(target) || target === index) return [index];
+    observePath(target);
+    await arm();
+    return [index, target];
+  };
+
+  const watching = new Map<string, { recursive?: boolean; stop: () => void }>();
+  let queued = Promise.resolve();
+  let metadataError = '';
+  let indexes: string[] = [];
+  let submodule = false;
+  let generation = connection.state.generation;
+  const off = connection.onState(state => {
+    if (signal.aborted) return;
+    if (state.status !== 'connected') { void changed(); return; }
+    if (state.generation === generation) return;
+    generation = state.generation;
+    // Re-registration alone cannot report changes that happened while the agent was disconnected.
+    void reconcile();
+  });
+  signal.addEventListener('abort', () => {
+    off();
+    for (const { stop } of watching.values()) stop();
+    watching.clear();
+  }, { once: true });
+
+  function reconcile(touched?: string[]) {
+    queued = queued.then(async () => {
+      if (signal.aborted) return;
+      const replaced = (entry: string) => touched?.some(path => entry === path || entry.startsWith(path + '/'));
+      const rebuild = !touched || (source !== 'untracked' && replaced(gitMarker)) ||
+        indexes.some(replaced) ||
+        (submodule && (replaced(path) || touched.includes(moduleMarker)));
+      for (const [entry, { stop }] of watching) {
+        if (!rebuild && !replaced(entry)) continue;
+        stop(); watching.delete(entry);
+      }
+      const problems: string[] = [];
+      const attempts = new Map<string, { recursive?: boolean; ready: Promise<void> }>();
+      const arm = async () => {
+        // Arm parents first so a missing child that appears during setup still produces an event.
+        for (const [directory, { names, recursive }] of [...directories].sort(([a], [b]) => a.length - b.length)) {
+          const registration = watching.get(directory) ?? attempts.get(directory);
+          if (registration && registration.recursive === recursive) continue;
+          watching.get(directory)?.stop();
+          watching.delete(directory);
+          const parent = attempts.get(posix.dirname(directory))?.ready;
+          const install = async () => {
+            await parent;
+            if (signal.aborted) return;
+            try {
+              const stop = await connection.fs.watch(directory, { recursive }, event => {
+                const changed = [...event.created, ...event.modified, ...event.removed].filter(path =>
+                  names.has(path) || (recursive && path.startsWith(directory + '/')));
+                if (changed.length && !signal.aborted) void reconcile(changed);
+              });
+              if (signal.aborted) stop();
+              else watching.set(directory, { recursive, stop });
+            } catch (error) {
+              if (signal.aborted) return;
+              const info = await connection.fs.stat(directory).catch(() => undefined);
+              if (info?.isDirectory || info === undefined) problems.push(String((error as Error).message ?? error));
+            }
+          };
+          attempts.set(directory, { recursive, ready: install() });
+        }
+        await Promise.all([...attempts.values()].map(({ ready }) => ready));
+      };
+      if (rebuild) {
+        directories.clear();
+        metadataError = '';
+        indexes = [];
+        // Watches on directory entries survive atomic saves and can rearm after a directory is recreated.
+        if (source !== 'staged') observePath(path);
+        if (source !== 'untracked') {
+          observePath(gitMarker);
+          // A Git directory moved during path discovery must invalidate that discovery.
+          await arm();
+          if (signal.aborted) return;
+          try { indexes = await gitInputs(base, source === 'staged', arm); }
+          catch (error) { metadataError = String((error as Error).message ?? error); }
+        }
+      }
+      // Arm the index before reading its topology, and the submodule before resolving its Git directory.
+      await arm();
+      if (rebuild && withWorktreeIndex && !signal.aborted) {
+        try {
+          const entries = (await gitOf(base, run)(['ls-files', '--stage', '-z', '--', comparison.path])).toString().split('\0');
+          submodule = entries.some(entry => entry.startsWith('160000 ') && entry.slice(entry.indexOf('\t') + 1) === comparison.path);
+          if (submodule) {
+            directoryOf(path).recursive = true;
+            await arm();
+            if (!signal.aborted && await connection.fs.stat(moduleMarker)) {
+              // Resolve dependencies in the same repository-local environment that Git uses for submodule status.
+              const variables = await gitOf(base, run)(['rev-parse', '--local-env-vars']);
+              const unset = variables.toString().trim().split('\n').filter(name =>
+                name !== 'GIT_CONFIG_PARAMETERS' && name !== 'GIT_CONFIG_COUNT');
+              indexes.push(...await gitInputs(path, true, arm, (cwd, args) => run(cwd, ['--git-dir=.git', ...args], unset)));
+            }
+          }
+        } catch (error) { metadataError = String((error as Error).message ?? error); }
+      }
+      if (metadataError) problems.push(metadataError);
+      if (!signal.aborted) await changed(problems.join('\n'));
+    });
+    return queued;
+  }
+  await reconcile();
 }

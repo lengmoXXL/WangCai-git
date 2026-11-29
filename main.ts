@@ -1,7 +1,7 @@
 import { workspaceAlias, type MachineConnection, type WorkspaceActive } from '@lengmoxxl/sdk';
 import type { MainContext } from '@lengmoxxl/sdk/channel';
-import { readFiles, readHistory, readOverview, readPatch, type RunGit } from './git';
-import type { DiffRequest, FilesRequest, HistoryRequest, OverviewRequest } from './shared';
+import { readFiles, readHistory, readOverview, readPatch, watchPatch, type RunGit } from './git';
+import type { DiffRequest, DiffUpdate, FilesRequest, HistoryRequest, OverviewRequest } from './shared';
 
 // What asks the window for the view this plugin draws: the topic it answers, and the plugin id init.ts lists.
 const showView = { event: 'core:show-view', data: { plugin: 'git' } };
@@ -27,24 +27,28 @@ export const config = {
 
 export function activate(context: MainContext) {
   const pending = new Set<AbortController>();
-  const connections = new Set<MachineConnection>();
-  // One request runs on its own connection to a machine, closed again at the end.
+  const watches = new Map<string, AbortController>();
   const withConnection = async <T>(machine: WorkspaceActive['machine'], body: (connection: MachineConnection) => Promise<T>): Promise<T> => {
     const controller = new AbortController();
     pending.add(controller);
     let connection: MachineConnection | undefined;
+    const release = () => { connection?.disconnect(); connection = undefined; };
     try {
       connection = await context.connect(machine, controller.signal);
       controller.signal.throwIfAborted();
-      connections.add(connection);
+      controller.signal.addEventListener('abort', release, { once: true });
       return await body(connection);
     } finally {
-      if (connection) { connection.disconnect(); connections.delete(connection); }
+      release();
       pending.delete(controller);
     }
   };
-  const runGit = (connection: MachineConnection): RunGit => async (cwd, args) => {
-    const result = await connection.subprocess.exec('git', ['--literal-pathspecs', '-c', 'color.ui=false', '-c', 'core.fsmonitor=false', ...args], {
+  const runGit = (connection: MachineConnection): RunGit => async (cwd, args, unset = []) => {
+    const gitArgs = ['--literal-pathspecs', '-c', 'color.ui=false', '-c', 'core.fsmonitor=false', ...args];
+    const [program, ...parameters] = unset.length
+      ? ['env', ...unset.flatMap(name => ['-u', name]), 'git', ...gitArgs]
+      : ['git', ...gitArgs];
+    const result = await connection.subprocess.exec(program, parameters, {
       cwd, env: { GIT_OPTIONAL_LOCKS: '0' },
     });
     return { stdout: Buffer.from(result.stdout), stderr: Buffer.from(result.stderr).toString(), code: result.code };
@@ -56,12 +60,57 @@ export function activate(context: MainContext) {
       readHistory(query, runGit(connection)))),
     context.ui.handle('files', (query: FilesRequest) => withConnection(query.terminal.machine, async connection =>
       readFiles(query, runGit(connection)))),
-    context.ui.handle('diff', (query: DiffRequest) => withConnection(query.terminal.machine, async connection =>
-      readPatch(query.root, query.comparison, runGit(connection)))),
+    context.ui.handle('open-diff', async ({ id, machine, root, comparison }: DiffRequest) => {
+      const controller = new AbortController();
+      const { signal } = controller;
+      watches.set(id, controller);
+      const close = () => { watches.delete(id); controller.abort(); };
+      try {
+        // Core shares an in-flight connection across callers, so a closed preview releases its own reference once ready.
+        const connection = await context.connect(machine);
+        if (signal.aborted) { connection.disconnect(); return; }
+        signal.addEventListener('abort', () => connection.disconnect(), { once: true });
+        // A fresh command lease cannot inherit a failed environment expansion from before reconnection.
+        const run: RunGit = (cwd, args, unset) => withConnection(machine, commands => {
+          signal.throwIfAborted();
+          return runGit(commands)(cwd, args, unset);
+        });
+        const live = comparison.source !== 'commit';
+        let previous: DiffUpdate | undefined;
+        const publish = (update: DiffUpdate) => {
+          if (signal.aborted || (previous?.watchError === update.watchError && previous.patch === update.patch && previous.error === update.error)) return;
+          previous = update;
+          context.ui.publish('diff-updated', update);
+        };
+        const refresh = async (watchError = '') => {
+          if (signal.aborted) return;
+          const { status, generation, error } = connection.state;
+          if (live && status !== 'connected') {
+            publish({ id, watchError: error ?? '正在重新连接' });
+            return;
+          }
+          const update: DiffUpdate = await readPatch(connection, root, comparison, run).then(
+            patch => ({ id, watchError, patch }), error => ({ id, watchError, error: String(error.message ?? error) }),
+          );
+          if (!live || (connection.state.status === 'connected' && connection.state.generation === generation)) publish(update);
+        };
+        if (live) await watchPatch(connection, root, comparison, run, signal, refresh);
+        else { await refresh(); close(); }
+      } catch (error) {
+        if (signal.aborted) return;
+        close();
+        throw error;
+      }
+    }),
+    context.ui.handle('close-diff', (id: string) => {
+      watches.get(id)?.abort();
+      watches.delete(id);
+    }),
   ];
   return () => {
     for (const remove of handlers) remove();
+    for (const watch of watches.values()) watch.abort();
+    watches.clear();
     for (const controller of pending) controller.abort();
-    for (const connection of connections) connection.disconnect();
   };
 }

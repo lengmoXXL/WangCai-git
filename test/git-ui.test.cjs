@@ -1,7 +1,8 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
-const { mkdirSync, writeFileSync } = require('node:fs');
+const { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } = require('node:fs');
+const { tmpdir } = require('node:os');
 const { join, resolve } = require('node:path');
 const { until, withHome } = require('@lengmoxxl/wangcai-testkit');
 
@@ -145,6 +146,169 @@ test('With auto refresh off, the Git page reads the repository only when asked',
     await refreshGit(page).click();
     await railFiles(page).filter({ hasText: 'fresh.ts' }).waitFor();
   }));
+
+test('an open patch follows worktree saves and index changes with status polling off', { timeout: caseTimeout }, async () => {
+  const provider = mkdtempSync(join(tmpdir(), 'wangcai-git-workspace-'));
+  try {
+    const lists = { tabs: gitListsNoAutoRefresh.tabs, workspaces: [{ id: 'patch-workspace', directory: provider }] };
+    await withHome('wangcai-git-patch-watch', lists, async ({ home, env, open }) => {
+      const { repo, git } = repoIn(home, env, 'repo');
+      const statusFailure = join(home, 'status-failure');
+      const alternateIndex = join(home, 'alternate-index');
+      writeFileSync(join(provider, 'main.cjs'), `exports.activate = ({ ui, global }) => {
+        ui.handle('cwd', () => {
+          if (require('node:fs').existsSync(${JSON.stringify(statusFailure)})) throw new Error('Workspace temporarily unavailable');
+          return ${JSON.stringify(repo)};
+        });
+        ui.handle('workspaces', () => [{ id: 'test', label: 'Patch test', machine: 'local', running: true }]);
+        let name = 'Patch test';
+        const machine = { id: 'local', name: 'local' };
+        const publish = () => global.publish('workspace:active', {
+          workspaceId: 'test', sessionId: 'test', machine, name
+        });
+        ui.handle('workspace-select', publish);
+        ui.handle('rename', () => { name = 'Renamed workspace'; return publish(); });
+        ui.handle('alternate-index', () => {
+          machine.env = { GIT_INDEX_FILE: '$HOME/alternate-index' };
+          return publish();
+        });
+        global.subscribe('workspace:query', publish);
+      };`);
+      const dir = join(repo, 'src');
+      mkdirSync(dir);
+      const file = join(dir, 'tracked.ts');
+      const deleted = join(repo, 'deleted.ts');
+      const moduleRepo = repoIn(home, env, 'upstream');
+      const moduleFile = join(moduleRepo.repo, 'module.ts');
+      writeFileSync(moduleFile, 'module base\n');
+      moduleRepo.git('add', '.'); moduleRepo.git('commit', '-qm', 'base');
+      const previousModuleHead = moduleRepo.git('rev-parse', 'HEAD').trim();
+      writeFileSync(moduleFile, 'module second commit\n');
+      moduleRepo.git('commit', '-qam', 'second commit');
+      const moduleHead = moduleRepo.git('rev-parse', 'HEAD').trim();
+      git('-c', 'protocol.file.allow=always', 'submodule', 'add', moduleRepo.repo, 'module');
+      writeFileSync(deleted, 'before deletion\n');
+      writeFileSync(file, 'base\n');
+      git('add', '.'); git('commit', '-qm', 'initial');
+      rmSync(deleted);
+      const nested = join(repo, 'module', 'module.ts');
+      writeFileSync(nested, 'dirty submodule\n');
+      writeFileSync(file, 'staged\n');
+      git('add', 'src/tracked.ts');
+      writeFileSync(file, 'first save\n');
+
+      const { page } = await open();
+      await page.locator('.workspaces').getByText('Patch test').waitFor();
+      await openView(page, 'Git');
+      await sectionFiles(page, '未暂存').filter({ hasText: 'tracked.ts' }).click();
+      const added = (text) => page.locator('.git-diff-line.add').getByText(text, { exact: true });
+      await added('+first save').waitFor();
+      await page.locator('.git-diff').press('j');
+      const cursorRow = () => page.locator('.git-diff-line').evaluateAll(lines => lines.findIndex(line => line.querySelector('.git-cursor')));
+      const row = await cursorRow();
+      assert.equal(row, 1);
+      const temporary = join(dir, 'atomic-save');
+      writeFileSync(temporary, 'second save\n');
+      renameSync(temporary, file);
+      await added('+second save').waitFor();
+      assert.equal(await cursorRow(), row, 'saving does not reset the cursor');
+
+      writeFileSync(statusFailure, '');
+      await page.evaluate(() => window.wangcai.call('request', 'patch-workspace', 'rename'));
+      const statusError = page.getByRole('alert').filter({ hasText: 'Workspace temporarily unavailable' });
+      await statusError.waitFor();
+      assert.equal(await cursorRow(), row, 'a workspace rename and failed status refresh keep the selected patch');
+
+      rmSync(dir, { recursive: true });
+      await page.locator('.git-diff-line.meta').getByText(/^deleted file mode /).waitFor();
+      rmSync(statusFailure);
+      await refreshGit(page).click();
+      await statusError.waitFor({ state: 'hidden' });
+      mkdirSync(dir);
+      writeFileSync(file, 'restored\n');
+      await added('+restored').waitFor();
+
+      const diff = page.locator('.git-diff');
+      const manyLines = (count) => Array.from({ length: count }, (_, line) => `line ${line + 1}`).join('\n') + '\n';
+      writeFileSync(file, manyLines(160));
+      await added('+line 160').waitFor();
+      await diff.press('G');
+      await diff.evaluate(element => { element.scrollTop = 0; });
+      writeFileSync(file, manyLines(80));
+      await added('+line 80').waitFor();
+      assert.equal(await diff.evaluate(element => element.scrollTop), 0, 'clamping the cursor leaves the viewport in place');
+
+      const index = join(repo, '.git', 'index');
+      const indexData = readFileSync(index);
+      await diff.evaluate(element => { element.scrollTop = 400; });
+      writeFileSync(index, 'invalid');
+      const patchError = diff.getByRole('alert').filter({ hasText: /index file/ });
+      await patchError.first().waitFor();
+      await added('+line 80').waitFor({ state: 'attached' });
+      assert.ok(await diff.evaluate(element => element.scrollTop > 0), 'a read failure keeps the last patch and its scroll position');
+      writeFileSync(index, indexData);
+      await patchError.first().waitFor({ state: 'hidden' });
+
+      writeFileSync(file, 'saved again\n');
+      await added('+saved again').waitFor();
+
+      execFileSync(env.WANGCAI_AGENT_SOURCE, ['server', 'stop'], { env });
+      writeFileSync(file, 'saved while disconnected\n');
+      await added('+saved while disconnected').waitFor();
+
+      await sectionFiles(page, '已暂存').filter({ hasText: 'tracked.ts' }).click();
+      await added('+staged').waitFor();
+      git('add', 'src/tracked.ts');
+      await added('+saved while disconnected').waitFor();
+      git('commit', '-qm', 'save', '--', 'src/tracked.ts');
+      await page.locator('.git-diff').getByText('无改动', { exact: true }).waitFor();
+
+      await sectionFiles(page, '未暂存').filter({ hasText: 'deleted.ts' }).click();
+      await page.locator('.git-diff-line.meta').getByText(/^deleted file mode /).waitFor();
+      writeFileSync(deleted, 'restored after deletion\n');
+      await added('+restored after deletion').waitFor();
+      await catchClicks(page);
+      await page.locator('.git-diff').press('G');
+      await page.locator('.git-diff').press('Enter');
+      await until(() => lastClick(page).then(click => click?.path === `git://${deleted}@:index~:worktree`));
+
+      await sectionFiles(page, '未暂存').filter({ hasText: 'module' }).click();
+      await added(`+Subproject commit ${moduleHead}-dirty`).waitFor();
+      writeFileSync(nested, 'module second commit\n');
+      await page.locator('.git-diff').getByText('无改动', { exact: true }).waitFor();
+      git('-C', 'module', 'update-ref', 'HEAD', previousModuleHead);
+      await added(`+Subproject commit ${previousModuleHead}-dirty`).waitFor();
+
+      git('-C', 'module', 'update-ref', 'HEAD', moduleHead);
+      const oldBlob = moduleRepo.git('rev-parse', `${previousModuleHead}:module.ts`).trim();
+      const newBlob = moduleRepo.git('rev-parse', `${moduleHead}:module.ts`).trim();
+      git('-C', 'module', 'update-index', '--cacheinfo', `100644,${oldBlob},module.ts`);
+      const indexDirectory = join(home, 'metadata');
+      mkdirSync(indexDirectory);
+      const indexTarget = join(indexDirectory, 'index');
+      writeFileSync(indexTarget, readFileSync(index));
+      symlinkSync(indexTarget, alternateIndex);
+      const alternateFile = join(repo, 'alternate.txt');
+      const stageAlternate = (text) => {
+        writeFileSync(alternateFile, text + '\n');
+        execFileSync('git', ['-C', repo, 'add', 'alternate.txt'], { env: { ...env, GIT_INDEX_FILE: alternateIndex } });
+      };
+      stageAlternate('alternate index only');
+      await page.evaluate(() => window.wangcai.call('request', 'patch-workspace', 'alternate-index'));
+      await sectionFiles(page, '已暂存').filter({ hasText: 'alternate.txt' }).waitFor();
+      await sectionFiles(page, '未暂存').filter({ hasText: 'module' }).click();
+      await added(`+Subproject commit ${moduleHead}-dirty`).waitFor();
+      git('-C', 'module', 'update-index', '--cacheinfo', `100644,${newBlob},module.ts`);
+      await diff.getByText('无改动', { exact: true }).waitFor();
+      await sectionFiles(page, '已暂存').filter({ hasText: 'alternate.txt' }).click();
+      await added('+alternate index only').waitFor();
+      stageAlternate('updated through index symlink');
+      await added('+updated through index symlink').waitFor();
+    });
+  } finally {
+    rmSync(provider, { recursive: true });
+  }
+});
 
 test('The rail answers hjkl, folds sections and toggles commits', { timeout: caseTimeout }, () => withGitApp('wangcai-git-keys',
   gitLists,
