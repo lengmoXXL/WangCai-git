@@ -70,4 +70,4 @@
 .git-diff-line.add { color: var(--wc-green); background: color-mix(in srgb, var(--wc-green) 12%, transparent); }
 .git-diff-line.del { color: var(--wc-red); background: color-mix(in srgb, var(--wc-red) 12%, transparent); }
 .git-diff-active { background: var(--wc-overlay); }
-.git-cursor { background: var(--wc-accent); color: var(--wc-surface); }
+.git-cursor { background: var(--wc-cursor); color: var(--wc-surface); }
