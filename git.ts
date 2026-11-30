@@ -88,7 +88,7 @@ const patchPath = ({ path }: Comparison) => {
 // command's own output rather than a second diffing of the two texts.
 export async function readPatch(connection: MachineConnection, root: string, comparison: Comparison, run: RunGit): Promise<string> {
   const path = patchPath(comparison);
-  const args = comparison.source === 'commit' ? ['show', '--format=', revision(comparison.rev), '--', path]
+  const args = comparison.source === 'commit' ? ['show', '--first-parent', '--format=', revision(comparison.rev), '--', path]
     : comparison.source === 'staged' ? ['diff', '--cached', '-M', '--', path]
     : comparison.source === 'unstaged' ? ['diff', '-M', '--', path]
     : comparison.source === 'untracked' ? ['diff', '--no-index', '--', '/dev/null', path]

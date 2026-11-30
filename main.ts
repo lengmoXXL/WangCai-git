@@ -12,7 +12,7 @@ export const keys = {
   // The page's own Ctrl+Shift+h and Ctrl+Shift+l: the core's Ctrl+h and Ctrl+l walk the window's panes, so the page
   // keeps this pair for itself and answers it only while it holds the keys.
   '<C-S-h>': { insert: true, desc: '回到 Git 列表', event: 'git:focus-rail' },
-  '<C-S-l>': { insert: true, desc: '进入 diff', event: 'git:focus-diff' },
+  '<C-S-l>': { insert: true, desc: '进入补丁', event: 'git:focus-diff' },
 };
 
 // Which fields this plugin takes from init.ts, and the default each one falls back to.

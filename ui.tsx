@@ -1,6 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
-import type { CSSProperties, KeyboardEvent, UIEvent } from 'react';
+import type { CSSProperties, UIEvent } from 'react';
 import { createRoot } from 'react-dom/client';
+import { EditorSelection, EditorState, StateField, type Text } from '@codemirror/state';
+import { Decoration, drawSelection, EditorView, highlightActiveLine } from '@codemirror/view';
+import { Vim, vim } from '@replit/codemirror-vim';
 import type { FileClick, WorkspaceActive } from '@lengmoxxl/sdk';
 import type { TabRecord, UiContext } from '@lengmoxxl/sdk/channel';
 import { bindKeys, pressIn } from '@lengmoxxl/sdk/keys';
@@ -122,136 +125,168 @@ function CommitRow({ commit, context, terminal, root, selected, cursor, toggle, 
 // How long an open page waits between two reads of the repository, when `autoRefresh` is on.
 const pollMilliseconds = 3000;
 
-type PatchLine = { text: string; kind: 'add' | 'del' | 'ctx' | 'hunk' | 'meta'; newLine?: number };
-
-// The patch git prints, line by line, each new-side line numbered so the cursor can land in the file: @@ sets the
-// counter, + and context lines advance it, - lines belong to the old side only.
-const parsePatch = (patch: string): PatchLine[] => {
-  const raw = patch.split('\n');
-  if (raw[raw.length - 1] === '') raw.pop();
-  const lines: PatchLine[] = [];
-  let next = 1;
-  for (const text of raw) {
-    if (text.startsWith('@@')) {
-      const at = text.match(/\+(\d+)/);
-      next = at ? Number(at[1]) : 1;
-      lines.push({ text, kind: 'hunk', newLine: next });
-    } else if (text.startsWith('+')) {
-      lines.push({ text, kind: 'add', newLine: next++ });
-    } else if (text.startsWith('-')) {
-      lines.push({ text, kind: 'del' });
-    } else if (text.startsWith(' ')) {
-      lines.push({ text, kind: 'ctx', newLine: next++ });
-    } else {
-      lines.push({ text, kind: 'meta' });
-    }
-  }
-  return lines;
+const patchMarks = {
+  add: Decoration.line({ class: 'git-diff-line add' }),
+  del: Decoration.line({ class: 'git-diff-line del' }),
+  ctx: Decoration.line({ class: 'git-diff-line ctx' }),
+  hunk: Decoration.line({ class: 'git-diff-line hunk' }),
+  meta: Decoration.line({ class: 'git-diff-line meta' }),
 };
 
-// Which pane last held the keyboard, so returning to the view seats it there again rather than always at the list.
-let lastPane: 'history' | 'patch' = 'history';
+function indexPatch(doc: Text) {
+  const marks = [];
+  const newLines: Array<number | undefined> = [];
+  let next: number | undefined;
+  let deleted = false, created = false;
+  for (let number = 1; number <= doc.lines; number++) {
+    const { text, from } = doc.line(number);
+    let kind: keyof typeof patchMarks = 'meta';
+    if (text.startsWith('diff ')) next = undefined;
+    const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(text);
+    if (hunk) {
+      next = Number(hunk[1]);
+      kind = 'hunk';
+      newLines[number] = next || undefined;
+    } else if (next !== undefined) {
+      if (text.startsWith('-')) kind = 'del';
+      else if (text.startsWith('+') || text.startsWith(' ') || text === '') {
+        kind = text.startsWith('+') ? 'add' : 'ctx';
+        newLines[number] = next++;
+      }
+    } else {
+      deleted ||= text.startsWith('deleted file mode ');
+      created ||= text.startsWith('new file mode ');
+    }
+    marks.push(patchMarks[kind].range(from));
+  }
+  return { marks: Decoration.set(marks), newLines, deleted: deleted && !created };
+}
 
-// The whole patch as a read-only vim view: a block cursor walks it with h/j/k/l, gg/G and a count, and Enter opens the
-// line it sits on in the editor.
+const patchIndex = StateField.define<ReturnType<typeof indexPatch>>({
+  create: state => indexPatch(state.doc),
+  update: (index, transaction) => transaction.docChanged ? indexPatch(transaction.newDoc) : index,
+  provide: field => EditorView.decorations.from(field, index => index.marks),
+});
+
+type PatchTarget = 'diff' | 'file';
+const patchActions = new WeakMap<EditorView, (target: PatchTarget) => void>();
+for (const [keys, target] of [['gd', 'diff'], ['gf', 'file']] as const) {
+  const name = 'wangcai-git-patch-' + target;
+  Vim.defineAction(name, cm => { patchActions.get((cm as { cm6: EditorView }).cm6)?.(target); });
+  Vim.mapCommand(keys, 'action', name, {}, { context: 'normal' });
+}
+
+const patchTheme = EditorView.theme({
+  '&': { height: '100%' },
+  '.cm-scroller': { fontFamily: 'inherit', lineHeight: 'inherit' },
+  '.cm-line': { padding: '0 8px', position: 'relative' },
+  // CodeMirror draws the selection behind the line text, so paint the row below it.
+  '.cm-line::before': { content: '""', position: 'absolute', inset: 0, zIndex: -10, pointerEvents: 'none', backgroundColor: 'var(--git-patch-line-background, transparent)' },
+  '.cm-activeLine::before': { backgroundColor: 'color-mix(in srgb, var(--git-patch-line-background, transparent), var(--wc-foreground) 5%)' },
+  '&.cm-editor.cm-focused .cm-fat-cursor': { backgroundColor: 'var(--wc-cursor)' },
+  '&.cm-editor:not(.cm-focused) .cm-fat-cursor': { outlineColor: 'var(--wc-cursor)' },
+  '&.cm-editor.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground': { backgroundColor: 'var(--wc-selection)' },
+  '.cm-panels-bottom': { backgroundColor: 'var(--wc-surface)', color: 'var(--wc-foreground)', borderTop: '1px solid var(--wc-border)' },
+  '.cm-vim-panel input': { color: 'inherit', caretColor: 'var(--wc-cursor)' },
+});
+
+function updatePatch(view: EditorView, patch: string) {
+  const { state } = view;
+  const text = patch.replace(/\n$/, '');
+  const previous = state.doc.toString();
+  if (text === previous) return;
+  const doc = state.toText(text);
+  const offset = (pos: number) => {
+    const old = state.doc.lineAt(pos);
+    const line = doc.line(Math.min(old.number, doc.lines));
+    return Math.min(line.to, line.from + pos - old.from);
+  };
+  const { ranges, mainIndex } = state.selection;
+  const selection = EditorSelection.create(ranges.map(range => EditorSelection.range(offset(range.anchor), offset(range.head))), mainIndex);
+  // Leave the unchanged ends in place so CodeMirror can anchor its viewport through a refresh.
+  let from = 0, to = previous.length, end = text.length;
+  while (from < to && from < end && previous[from] === text[from]) from++;
+  while (to > from && end > from && previous[to - 1] === text[end - 1]) { to--; end--; }
+  view.dispatch({ changes: { from, to, insert: text.slice(from, end) }, selection });
+}
+
+type PatchNotice = { empty?: boolean; error?: string; watchError?: string };
+const hasCurrentPatch = ({ empty, error }: PatchNotice) => empty !== undefined && !error;
+
 function DiffPreview({ context, machine, root, comparison }: { context: UiContext; machine: WorkspaceActive['machine']; root: string; comparison: Comparison }) {
-  const [patch, setPatch] = useState<PatchLine[]>();
-  const [error, setError] = useState('');
-  const [watchError, setWatchError] = useState('');
-  const [cursor, setCursor] = useState({ line: 0, col: 0 });
+  const [notice, setNotice] = useState<PatchNotice>({});
+  const { empty, error, watchError } = notice;
   const element = useRef<HTMLDivElement>(null);
-  const count = useRef('');
-  const pendingG = useRef(false);
-  const seatedCol = (line: PatchLine | undefined, col: number) => Math.min(col, Math.max(0, (line?.text.length ?? 1) - 1));
-  useEffect(() => {
+  const openTarget = useRef<(target: PatchTarget) => void>(undefined);
+  useLayoutEffect(() => {
+    const file = absolute(root, comparison.path);
+    const view = new EditorView({ parent: element.current!, extensions: [
+      vim(), drawSelection(), highlightActiveLine(), patchIndex, patchTheme,
+      EditorState.readOnly.of(true), EditorState.allowMultipleSelections.of(true), EditorState.lineSeparator.of('\n'),
+      EditorView.editable.of(false), EditorView.contentAttributes.of({ tabindex: '0', 'aria-label': 'Git 补丁' }),
+    ] });
+    const focused = document.activeElement;
+    if (!(focused instanceof HTMLElement && ['INPUT', 'TEXTAREA'].includes(focused.tagName))) {
+      view.focus();
+    }
+    let current: PatchNotice = {};
+    setNotice(current);
+    const report = (change: PatchNotice) => {
+      current = { ...current, ...change };
+      setNotice(current);
+    };
+    const open = (target: PatchTarget) => {
+      const { doc, selection } = view.state;
+      const { newLines, deleted } = view.state.field(patchIndex);
+      const patchAvailable = hasCurrentPatch(current);
+      const line = patchAvailable ? newLines[doc.lineAt(selection.main.head).number] : undefined;
+      if (target === 'file') openInEditor(context, machine, file, comparison.source === 'commit' || comparison.source === 'staged' ? undefined : line);
+      else if (patchAvailable) openInEditor(context, machine, comparisonUri(root, comparison, deleted), line);
+    };
+    patchActions.set(view, open);
+    openTarget.current = open;
+    const pane = view.dom.closest('.git-diff');
+    const offOpenFile = context.global.subscribe('git:open-file', () => {
+      if (pane?.contains(document.activeElement) && pane.checkVisibility()) open('file');
+    });
     let alive = true;
-    setPatch(undefined); setError(''); setWatchError(''); setCursor({ line: 0, col: 0 });
-    count.current = ''; pendingG.current = false;
-    element.current?.scrollTo(0, 0);
     const id = crypto.randomUUID();
     const off = context.ui.subscribe<DiffUpdate>('diff-updated', update => {
-      if (update.id !== id) return;
-      setWatchError(update.watchError);
-      if (update.patch === undefined) { if (update.error !== undefined) setError(update.error); return; }
-      setError('');
-      const lines = parsePatch(update.patch);
-      setPatch(lines);
-      setCursor(cursor => {
-        const line = Math.min(cursor.line, Math.max(0, lines.length - 1));
-        const col = seatedCol(lines[line], cursor.col);
-        return line === cursor.line && col === cursor.col ? cursor : { line, col };
-      });
+      if (!alive || update.id !== id) return;
+      if (update.patch !== undefined) {
+        updatePatch(view, update.patch);
+        report({ empty: !update.patch, error: undefined, watchError: update.watchError });
+      } else {
+        report({ error: update.error ?? current.error, watchError: update.watchError });
+      }
     });
-    void context.ui.request('open-diff', { id, machine, root, comparison }).catch(problem => { if (alive) setError(problem.message); });
+    void context.ui.request('open-diff', { id, machine, root, comparison }).catch(problem => {
+      if (alive) report({ error: problem.message });
+    });
     return () => {
       alive = false;
       off();
+      offOpenFile();
+      openTarget.current = undefined;
+      patchActions.delete(view);
+      view.destroy();
       void context.ui.request('close-diff', id).catch(() => undefined);
     };
   }, [context, machine, root, comparison]);
-  const lines = patch ?? [];
-  const showEditor = (path: string, line?: number) => openInEditor(context, machine, path, line);
-  // A freshly opened pane takes the keyboard.
-  useEffect(() => {
-    const node = element.current;
-    const at = document.activeElement;
-    // This mount effect runs before the list's focusin watcher is attached, so it records the pane itself.
-    if (node && !(at instanceof HTMLElement && ['INPUT', 'TEXTAREA'].includes(at.tagName))) { lastPane = 'patch'; node.focus(); }
-  }, []);
-  const open = (at: number) => {
-    const line = lines[at];
-    if (error || !line?.newLine) return;
-    const deleted = lines.some(line => line.kind === 'meta' && line.text.startsWith('deleted file mode ')) &&
-      !lines.some(line => line.kind === 'meta' && line.text.startsWith('new file mode '));
-    showEditor(comparisonUri(root, comparison, deleted), line.newLine);
-  };
-  const move = (line: number, col: number) => {
-    setCursor({ line, col: seatedCol(lines[line], col) });
-    if (line !== cursor.line) element.current?.querySelectorAll('.git-diff-line')[line]?.scrollIntoView({ block: 'nearest' });
-  };
-  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.target !== event.currentTarget || !lines.length) return;
-    const key = event.key;
-    if (/^[0-9]$/.test(key) && !(key === '0' && count.current === '')) { count.current += key; event.preventDefault(); return; }
-    const step = Number(count.current) || 1;
-    count.current = '';
-    if (key === 'g') { if (pendingG.current) { move(0, 0); pendingG.current = false; } else pendingG.current = true; event.preventDefault(); return; }
-    pendingG.current = false;
-    const last = lines.length - 1;
-    if (key === 'j') { move(Math.min(last, cursor.line + step), cursor.col); event.preventDefault(); }
-    else if (key === 'k') { move(Math.max(0, cursor.line - step), cursor.col); event.preventDefault(); }
-    else if (key === 'h') { move(cursor.line, Math.max(0, cursor.col - step)); event.preventDefault(); }
-    else if (key === 'l') { move(cursor.line, cursor.col + step); event.preventDefault(); }
-    else if (key === 'G') { move(last, cursor.col); event.preventDefault(); }
-    else if (key === 'Enter') { open(cursor.line); event.preventDefault(); }
-  };
-  const col = seatedCol(lines[cursor.line], cursor.col);
-  return <div className="git-diff" ref={element} tabIndex={0} onKeyDown={onKeyDown}>
+  return <div className="git-diff">
     <div className="git-diff-head">
-      <span className="git-diff-path" title={comparison.oldPath ? `${comparison.oldPath} → ${comparison.path}` : comparison.path}>{comparison.path}</span>
-      <button className="git-diff-open" onClick={() => showEditor(absolute(root, comparison.path))}>打开文件</button>
+      <span className="git-diff-path" title={comparison.oldPath ? comparison.oldPath + ' → ' + comparison.path : comparison.path}>{comparison.path}</span>
+      <button className="git-icon" aria-label="打开对比" title="打开对比" disabled={!hasCurrentPatch(notice)} onClick={() => openTarget.current?.('diff')}>
+        <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 2.5h6l3 3v8h-9zM9.5 2.5v3h3M5.5 7.5h4m-2-2v4m-2 2h4"/></svg>
+      </button>
+      <button className="git-icon" aria-label="打开文件" title="打开文件" onClick={() => openTarget.current?.('file')}>
+        <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 2.5h6l3 3v8h-9zM9.5 2.5v3h3M5.5 8.5h5m-5 2.5h5"/></svg>
+      </button>
     </div>
     {watchError && watchError !== error && <div className="git-note" role="alert">无法监听改动：{watchError}</div>}
     {error && <div className="git-note" role="alert">{error}</div>}
-    {patch === undefined ? !error && <div className="git-note">正在读取…</div>
-      : !lines.length ? <div className="git-note">无改动</div>
-      : lines.map((line, at) => {
-          const active = at === cursor.line;
-          return <div key={at} data-line={line.newLine} data-col={active ? col : undefined} className={`git-diff-line ${line.kind}${active ? ' git-diff-active' : ''}`} onClick={(event) => {
-            const range = document.caretRangeFromPoint?.(event.clientX, event.clientY);
-            let clicked = 0;
-            if (range && event.currentTarget.contains(range.startContainer)) {
-              const before = range.cloneRange();
-              before.selectNodeContents(event.currentTarget);
-              before.setEnd(range.startContainer, range.startOffset);
-              clicked = before.toString().length;
-            }
-            setCursor({ line: at, col: seatedCol(line, clicked) });
-            open(at);
-          }}>
-            {active ? <>{line.text.slice(0, col)}<span className="git-cursor">{line.text[col] ?? ' '}</span>{line.text.slice(col + 1)}</> : line.text || ' '}
-          </div>;
-        })}
+    {empty === undefined ? !error && <div className="git-note">正在读取…</div> : empty && <div className="git-note">无改动</div>}
+    <div className="git-patch-buffer" ref={element} />
   </div>;
 }
 
@@ -266,9 +301,10 @@ function Repository({ context, terminal, activation, autoRefresh }: { context: U
   const [railPeek, setRailPeek] = useState(false);
   // The row the rail's keys hold, named by the row's own key, so a read that redraws the list leaves it on that row.
   const [cursor, setCursor] = useState('');
-  // The change the board previews: choosing a file renders its patch here, and a hunk a click opens in the editor.
+  // The preview selection is independent of the row holding keyboard focus.
   const [comparison, setComparison] = useState<Comparison | null>(null);
   const body = useRef<HTMLDivElement>(null);
+  const lastPane = useRef<'history' | 'patch'>('history');
   const drag = useRef<{ origin: number; width: number }>(undefined);
   const railMinimum = 180;
   const railMaximum = Math.round((body.current?.clientWidth ?? 0) * 0.7);
@@ -355,10 +391,13 @@ function Repository({ context, terminal, activation, autoRefresh }: { context: U
     const stage = details.dataset.stage as Stage;
     writeLayout({ folded: closed ? (folded.includes(stage) ? folded : [...folded, stage]) : folded.filter((one) => one !== stage) });
   };
-  // Choosing a file from the rail previews its change in the board; a hunk or the open button is what hands it to the editor.
+  const focusPatch = () => body.current?.querySelector<HTMLElement>('.git-diff .cm-content')?.focus({ preventScroll: true });
   const show = (next: Comparison) => {
     setRailPeek(false);
-    setComparison(next);
+    setComparison(current => current && current.path === next.path && current.oldPath === next.oldPath &&
+      (current.source === 'commit' ? next.source === 'commit' && current.rev === next.rev : current.source === next.source)
+      ? current : next);
+    if (!railShown) requestAnimationFrame(focusPatch);
   };
   // leader gf opens the held file as a normal editable view rather than a comparison: the worktree file itself.
   const openHeldFile = () => {
@@ -371,7 +410,7 @@ function Repository({ context, terminal, activation, autoRefresh }: { context: U
     const row = heldRow();
     row?.click();
     // A file row opens the patch and hands it the keys once the click settles; a commit or section row only toggles its list.
-    if (row?.dataset.path) requestAnimationFrame(() => body.current?.closest('[data-plugin]')?.querySelector<HTMLElement>('.git-diff')?.focus());
+    if (row?.dataset.path && railShown) requestAnimationFrame(focusPatch);
   };
   const out = () => {
     const row = heldRow();
@@ -403,22 +442,25 @@ function Repository({ context, terminal, activation, autoRefresh }: { context: U
   useEffect(() => {
     const backToRail = context.global.subscribe('git:focus-rail', () => { if (shown()) leaveDiff(); });
     const intoDiff = context.global.subscribe('git:focus-diff', () => { if (shown()) into(); });
-    const openFile = context.global.subscribe('git:open-file', () => { if (shown()) openHeldFile(); });
+    const openFile = context.global.subscribe('git:open-file', () => {
+      const active = document.activeElement;
+      if (active?.closest('.git-rail') && body.current?.contains(active) && shown()) openHeldFile();
+    });
     return () => { backToRail(); intoDiff(); openFile(); };
-  }, [context, railShown, railPeek]);
+  }, [context, overview?.root, terminal.machine, railShown, railPeek]);
   // The rail answers the keys the way a vim list does. The width handle reads its own keys, so a press made in it is
   // not a press for the rail.
   useEffect(() => {
     const panel = body.current?.closest<HTMLElement>('.sidebar-panel');
     if (!panel) return;
     const regain = () => {
-      const patch = lastPane === 'patch' ? panel.querySelector<HTMLElement>('.git-diff') : null;
-      if (patch) patch.focus(); else seatRow();
+      const patch = lastPane.current === 'patch' ? panel.querySelector<HTMLElement>('.git-diff .cm-content') : null;
+      if (patch) patch.focus({ preventScroll: true }); else seatRow();
     };
     const notePane = (event: FocusEvent) => {
       const target = event.target as HTMLElement;
-      if (target.closest('.git-diff')) lastPane = 'patch';
-      else if (target.closest('.git-rail')) lastPane = 'history';
+      if (target.closest('.git-diff')) lastPane.current = 'patch';
+      else if (target.closest('.git-rail')) lastPane.current = 'history';
     };
     panel.addEventListener('wangcai:shown', regain);
     panel.addEventListener('focusin', notePane);
@@ -488,7 +530,7 @@ function Repository({ context, terminal, activation, autoRefresh }: { context: U
         <div className="git-board">
           {comparison
             ? <DiffPreview context={context} machine={terminal.machine} root={overview.root} comparison={comparison} />
-            : <div className="git-note">选择文件查看改动，点击改动处跳转到文件</div>}
+            : <div className="git-note">选择文件查看改动</div>}
         </div>
       </div>}
   </section>;

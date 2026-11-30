@@ -52,6 +52,7 @@ const poll = 3000;
 
 // The file click the rail publishes when it opens a comparison, caught on the page instead of in a view of its own.
 const catchClicks = (page) => page.evaluate(() => {
+  if (window.__clicks) { window.__clicks.length = 0; return; }
   window.__clicks = [];
   window.wangcai.subscribe('onclick', (file) => window.__clicks.push(file));
 });
@@ -59,6 +60,7 @@ const lastClick = (page) => page.evaluate(() => window.__clicks.at(-1));
 
 const gitFile = '.git-file';
 const gitRail = (page) => page.locator('.git-rail');
+const patchBuffer = (page) => page.locator('.git-diff .cm-content');
 const railFiles = (page) => gitRail(page).locator(gitFile);
 const sectionFiles = (page, name) => gitRail(page).locator('details').filter({ has: page.locator('summary', { hasText: new RegExp(`^${name}`) }) }).locator(gitFile);
 const commitFiles = (page) => gitRail(page).locator(`.git-commit-files ${gitFile}`);
@@ -88,8 +90,9 @@ const repoIn = (home, env, name) => {
 };
 
 const gitTab = { id: 'git', directory };
-const gitLists = { workspaces: ['terminal-agent'], tabs: [gitTab] };
-const gitListsNoAutoRefresh = { workspaces: ['terminal-agent'], tabs: [{ ...gitTab, config: { autoRefresh: false } }] };
+// Terminal waits read DOM text, which the WebGL renderer paints onto a canvas.
+const gitLists = { workspaces: [{ id: 'terminal-agent', config: { gpuAcceleration: false } }], tabs: [gitTab] };
+const gitListsNoAutoRefresh = { ...gitLists, tabs: [{ ...gitTab, config: { autoRefresh: false } }] };
 
 // One case with the Git view open, a local workspace it follows, and no error on the page by the end.
 const withGitApp = (prefix, lists, body) => withHome(prefix, lists, async ({ home, env, open }) => {
@@ -187,7 +190,7 @@ test('an open patch follows worktree saves and index changes with status polling
       moduleRepo.git('commit', '-qam', 'second commit');
       const moduleHead = moduleRepo.git('rev-parse', 'HEAD').trim();
       git('-c', 'protocol.file.allow=always', 'submodule', 'add', moduleRepo.repo, 'module');
-      writeFileSync(deleted, 'before deletion\n');
+      writeFileSync(deleted, 'unchanged\n\nbefore deletion\n');
       writeFileSync(file, 'base\n');
       git('add', '.'); git('commit', '-qm', 'initial');
       rmSync(deleted);
@@ -203,10 +206,30 @@ test('an open patch follows worktree saves and index changes with status polling
       await sectionFiles(page, '未暂存').filter({ hasText: 'tracked.ts' }).click();
       const added = (text) => page.locator('.git-diff-line.add').getByText(text, { exact: true });
       await added('+first save').waitFor();
-      await page.locator('.git-diff').press('j');
-      const cursorRow = () => page.locator('.git-diff-line').evaluateAll(lines => lines.findIndex(line => line.querySelector('.git-cursor')));
+      assert.equal(await patchBuffer(page).getAttribute('contenteditable'), 'false');
+      const original = await patchBuffer(page).textContent();
+      await patchBuffer(page).press('d');
+      await page.keyboard.press('d');
+      assert.equal(await patchBuffer(page).textContent(), original, 'Vim commands cannot change the patch');
+      await page.keyboard.type('gg');
+      await page.keyboard.press('Control+v');
+      await page.keyboard.type('jl');
+      await until(() => page.locator('.git-diff .cm-selectionBackground').count().then(count => count >= 2));
+      await page.keyboard.press('Escape');
+      const cursorRow = () => page.locator('.git-diff-line').evaluateAll(lines => lines.findIndex(line => line.classList.contains('cm-activeLine')));
+      await page.keyboard.type('gg2j');
+      assert.equal(await cursorRow(), 2, 'Vim applies counts to vertical motions');
+      await patchBuffer(page).press('k');
       const row = await cursorRow();
       assert.equal(row, 1);
+      assert.ok(await page.locator('.git-diff .cm-fat-cursor.cm-cursor-primary').evaluate(cursor => {
+        const expected = document.createElement('span');
+        expected.style.backgroundColor = 'var(--wc-cursor)';
+        cursor.after(expected);
+        const matches = getComputedStyle(cursor).backgroundColor === getComputedStyle(expected).backgroundColor;
+        expected.remove();
+        return matches;
+      }), 'the Vim cursor uses the editor theme’s cursor color');
       const temporary = join(dir, 'atomic-save');
       writeFileSync(temporary, 'second save\n');
       renameSync(temporary, file);
@@ -229,23 +252,25 @@ test('an open patch follows worktree saves and index changes with status polling
       await added('+restored').waitFor();
 
       const diff = page.locator('.git-diff');
+      const scroller = diff.locator('.cm-scroller');
       const manyLines = (count) => Array.from({ length: count }, (_, line) => `line ${line + 1}`).join('\n') + '\n';
       writeFileSync(file, manyLines(160));
+      await added('+line 1').waitFor();
+      await patchBuffer(page).press('G');
       await added('+line 160').waitFor();
-      await diff.press('G');
-      await diff.evaluate(element => { element.scrollTop = 0; });
+      await scroller.evaluate(element => { element.scrollTop = 0; });
       writeFileSync(file, manyLines(80));
-      await added('+line 80').waitFor();
-      assert.equal(await diff.evaluate(element => element.scrollTop), 0, 'clamping the cursor leaves the viewport in place');
+      await diff.locator('.hunk').getByText(/^@@ -1 \+1,80 @@/).waitFor();
+      assert.equal(await scroller.evaluate(element => element.scrollTop), 0, 'clamping the cursor leaves the viewport in place');
 
       const index = join(repo, '.git', 'index');
       const indexData = readFileSync(index);
-      await diff.evaluate(element => { element.scrollTop = 400; });
+      await scroller.evaluate(element => { element.scrollTop = 400; });
       writeFileSync(index, 'invalid');
       const patchError = diff.getByRole('alert').filter({ hasText: /index file/ });
       await patchError.first().waitFor();
-      await added('+line 80').waitFor({ state: 'attached' });
-      assert.ok(await diff.evaluate(element => element.scrollTop > 0), 'a read failure keeps the last patch and its scroll position');
+      await added('+line 1').waitFor({ state: 'attached' });
+      assert.ok(await scroller.evaluate(element => element.scrollTop > 0), 'a read failure keeps the last patch and its scroll position');
       writeFileSync(index, indexData);
       await patchError.first().waitFor({ state: 'hidden' });
 
@@ -258,6 +283,11 @@ test('an open patch follows worktree saves and index changes with status polling
 
       await sectionFiles(page, '已暂存').filter({ hasText: 'tracked.ts' }).click();
       await added('+staged').waitFor();
+      await catchClicks(page);
+      await added('+staged').click();
+      await page.keyboard.type('gf');
+      await until(() => lastClick(page).then(click => click?.path === file));
+      assert.equal((await lastClick(page)).line, undefined, 'staged line numbers do not direct the worktree caret');
       git('add', 'src/tracked.ts');
       await added('+saved while disconnected').waitFor();
       git('commit', '-qm', 'save', '--', 'src/tracked.ts');
@@ -265,14 +295,42 @@ test('an open patch follows worktree saves and index changes with status polling
 
       await sectionFiles(page, '未暂存').filter({ hasText: 'deleted.ts' }).click();
       await page.locator('.git-diff-line.meta').getByText(/^deleted file mode /).waitFor();
-      writeFileSync(deleted, 'restored after deletion\n');
+      git('config', 'diff.suppressBlankEmpty', 'true');
+      writeFileSync(deleted, 'unchanged\n\nrestored after deletion\n');
       await added('+restored after deletion').waitFor();
       await catchClicks(page);
-      await page.locator('.git-diff').press('G');
-      await page.locator('.git-diff').press('Enter');
+      await added('+restored after deletion').click();
+      assert.equal(await lastClick(page), undefined, 'a mouse click only seats the cursor');
+      await page.keyboard.type('gd');
       await until(() => lastClick(page).then(click => click?.path === `git://${deleted}@:index~:worktree`));
+      assert.equal((await lastClick(page)).line, 3);
+      await page.keyboard.type('gf');
+      await until(() => lastClick(page).then(click => click?.path === deleted));
+      assert.equal((await lastClick(page)).line, 3);
 
+      await page.keyboard.press('Control+Shift+H');
+      await until(() => gitRail(page).evaluate(rail => rail.contains(document.activeElement)));
+      await page.keyboard.press('j');
+      assert.equal(await heldKey(page), 'change:unstaged:module');
+      const openFocusedFile = () => page.evaluate(async () => {
+        const { bindings } = await window.wangcai.call('keymap');
+        const binding = bindings.find(key => key.plugin === 'git' && key.keys === '<leader>gf');
+        await window.wangcai.call('key', binding.id);
+      });
+      await catchClicks(page);
+      await openFocusedFile();
+      await until(() => lastClick(page).then(click => click?.path === join(repo, 'module')));
+      await added('+restored after deletion').click();
+      await catchClicks(page);
+      await openFocusedFile();
+      await until(() => lastClick(page).then(click => click?.path === deleted));
+
+      const toggleRail = page.getByRole('button', { name: '切换 Git 列表' });
+      await toggleRail.click();
+      await page.keyboard.press('Control+Shift+H');
       await sectionFiles(page, '未暂存').filter({ hasText: 'module' }).click();
+      await until(() => patchBuffer(page).evaluate(buffer => buffer === document.activeElement));
+      await toggleRail.click();
       await added(`+Subproject commit ${moduleHead}-dirty`).waitFor();
       writeFileSync(nested, 'module second commit\n');
       await page.locator('.git-diff').getByText('无改动', { exact: true }).waitFor();
@@ -346,7 +404,7 @@ test('The rail answers hjkl, folds sections and toggles commits', { timeout: cas
     assert.match(await heldKey(page), /^commit:/, 'h on a file closes the commit and leaves the keys on its row');
   }));
 
-test('A chosen file previews its change; a hunk opens the comparison and the button opens the file', { timeout: caseTimeout }, () => withGitApp('wangcai-git-click',
+test('A chosen file previews its change; gd opens the comparison and the button opens the file', { timeout: caseTimeout }, () => withGitApp('wangcai-git-click',
   gitLists,
   async ({ home, env, page }) => {
     const { repo, git } = repoIn(home, env, 'repo');
@@ -359,11 +417,12 @@ test('A chosen file previews its change; a hunk opens the comparison and the but
     writeFileSync(join(repo, 'new.ts'), 'const n = 1;\n');
     await readRepo(page, repo, 'repo');
     await catchClicks(page);
-    // Choosing a file renders its patch in the board; clicking a hunk hands the comparison to the editor.
+    // The hunk seats the cursor; gd hands its comparison to the editor.
     const choose = async (section, name) => {
       await sectionFiles(page, section).filter({ hasText: name }).click();
       await page.locator('.git-diff-line.hunk').first().waitFor();
       await page.locator('.git-diff-line.hunk').first().click();
+      await page.keyboard.type('gd');
     };
     // The unstaged side reads the index against the worktree; the staged side reads HEAD against the index.
     await choose('未暂存', 'app.ts');
@@ -399,6 +458,7 @@ test('Ctrl+Shift+h slides a hidden list out, and choosing a file slides it back'
     await page.keyboard.press('l');
     await page.locator('.git-diff-line.hunk').first().waitFor();
     await page.locator('.git-diff-line.hunk').first().click();
+    await page.keyboard.type('gd');
     await until(async () => (await lastClick(page))?.path.endsWith('peek.ts@:index~:worktree'));
     assert.equal(await gitRail(page).isVisible(), false, 'the file the keys chose slides the list away again');
   }));
@@ -428,9 +488,11 @@ test('A Git tab that opens again draws the layout the last one was left at', { t
     assert.equal(await gitRail(page).locator('details[data-stage=unstaged]').evaluate((details) => details.open), false, 'the section folded before stays folded');
   }));
 
-test('the preview patch answers vim motions', { timeout: caseTimeout }, () => withGitApp('wangcai-git-vim',
-  gitLists,
-  async ({ home, env, page }) => {
+test('the preview patch answers vim motions', { timeout: caseTimeout }, async (t) => {
+  const provider = mkdtempSync(join(tmpdir(), 'wangcai-git-vim-workspace-'));
+  t.after(() => rmSync(provider, { recursive: true }));
+  const lists = { workspaces: [{ id: 'patch-workspace', directory: provider }], tabs: gitLists.tabs };
+  await withHome('wangcai-git-vim', lists, async ({ home, env, open }) => {
     const { repo, git } = repoIn(home, env, 'repo');
     const file = join(repo, 'app.ts');
     const lines = Array.from({ length: 12 }, (_, at) => `const line${at} = ${at};`);
@@ -439,12 +501,46 @@ test('the preview patch answers vim motions', { timeout: caseTimeout }, () => wi
     lines[1] = 'const line1 = 100;';
     lines[9] = 'const line9 = 900;';
     writeFileSync(file, lines.join('\n') + '\n');
-    await readRepo(page, repo, 'repo');
+    writeFileSync(join(provider, 'main.cjs'), `exports.activate = ({ ui, global }) => {
+      ui.handle('cwd', () => ${JSON.stringify(repo)});
+      ui.handle('workspaces', () => [{ id: 'test', label: 'Patch test', machine: 'local', running: true }]);
+      const publish = () => global.publish('workspace:active', {
+        workspaceId: 'test', sessionId: 'test', machine: { id: 'local', name: 'local' }, name: 'Patch test'
+      });
+      ui.handle('workspace-select', publish);
+      global.subscribe('workspace:query', publish);
+    };`);
+
+    const { page } = await open();
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
+    await page.locator('.workspaces').getByText('Patch test').waitFor();
+    await openView(page, 'Git');
     await sectionFiles(page, '未暂存').filter({ hasText: 'app.ts' }).click();
-    await until(() => page.locator('.git-diff-line').count().then(n => n > 0));
-    await until(() => page.evaluate(() => document.activeElement?.classList.contains('git-diff') ?? false));
-    const cursorAt = () => page.evaluate(() => [...document.querySelectorAll('.git-diff-line')].findIndex(el => el.querySelector('.git-cursor')));
-    const colOf = () => page.evaluate(() => Number(document.querySelector('.git-diff-line[data-col]')?.getAttribute('data-col')));
+    await page.locator('.git-diff-line.hunk').first().waitFor();
+    await until(() => patchBuffer(page).evaluate(el => el === document.activeElement));
+    await page.keyboard.type(':');
+    const command = page.locator('.git-diff .cm-vim-panel input');
+    await command.waitFor();
+    assert.ok(await command.evaluate(input => {
+      const panel = getComputedStyle(input.closest('.cm-panels-bottom'));
+      const header = getComputedStyle(input.closest('.git-diff').querySelector('.git-diff-head'));
+      return panel.backgroundColor === header.backgroundColor &&
+        getComputedStyle(input).color === getComputedStyle(input.closest('.git-page')).color;
+    }), 'the Vim command line uses the Git theme');
+    await page.keyboard.press('Escape');
+    await command.waitFor({ state: 'hidden' });
+    const cursorAt = () => page.locator('.git-diff-line').evaluateAll(lines => lines.findIndex(line => line.classList.contains('cm-activeLine')));
+    const colOf = () => page.evaluate(() => {
+      const line = document.querySelector('.git-diff .cm-activeLine');
+      const selection = document.getSelection();
+      if (!line || !selection?.focusNode || !line.contains(selection.focusNode)) return -1;
+      const range = document.createRange();
+      range.selectNodeContents(line);
+      range.setEnd(selection.focusNode, selection.focusOffset);
+      return range.toString().length;
+    });
     await until(() => cursorAt().then(n => n === 0));
     await page.keyboard.type('j');
     await until(() => cursorAt().then(n => n === 1));
@@ -462,21 +558,22 @@ test('the preview patch answers vim motions', { timeout: caseTimeout }, () => wi
     await until(() => colOf().then(c => c === 4));
     await page.keyboard.type('h');
     await until(() => colOf().then(c => c === 3));
-    // A click seats the cursor where it lands; a - line carries no new-side line, so the preview stays put.
+    await catchClicks(page);
     const delAt = await page.evaluate(() => [...document.querySelectorAll('.git-diff-line')].findIndex(el => el.classList.contains('del')));
     await page.locator('.git-diff-line.del').first().click();
     await until(() => cursorAt().then(n => n === delAt));
+    assert.equal(await lastClick(page), undefined, 'clicking a line does not open another view');
     await page.keyboard.type('G');
     const last = (await page.locator('.git-diff-line').count()) - 1;
     await until(() => cursorAt().then(n => n === last));
-    const expected = Number(await page.locator('.git-diff-line').nth(last).getAttribute('data-line'));
-    await catchClicks(page);
-    await page.keyboard.press('Enter');
+    await page.keyboard.type('gd');
     await until(() => lastClick(page).then(click => click?.path?.startsWith('git://')));
     const opened = await lastClick(page);
     assert.equal(opened.path, `git://${repo}/app.ts@:index~:worktree`);
-    assert.equal(opened.line, expected, 'Enter opens the cursor line at the new-side line it carries');
-  }));
+    assert.equal(opened.line, 12, 'gd opens the comparison at the cursor’s new-side line');
+    assert.deepEqual(errors, []);
+  });
+});
 
 test('l hands the keyboard to the patch view even when it is already shown', { timeout: caseTimeout }, () => withGitApp('wangcai-git-l-focus',
   gitLists,
@@ -493,5 +590,5 @@ test('l hands the keyboard to the patch view even when it is already shown', { t
     await sectionFiles(page, '未暂存').filter({ hasText: 'app.ts' }).click();
     await until(() => page.evaluate(() => document.activeElement?.closest('.git-rail') !== null));
     await page.keyboard.press('l');
-    await until(() => page.evaluate(() => document.activeElement?.classList.contains('git-diff') ?? false));
+    await until(() => patchBuffer(page).evaluate(el => el === document.activeElement));
   }));
