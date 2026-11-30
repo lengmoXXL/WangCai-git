@@ -216,7 +216,7 @@ test('an open patch follows worktree saves and index changes with status polling
       await page.keyboard.type('jl');
       await until(() => page.locator('.git-diff .cm-selectionBackground').count().then(count => count >= 2));
       await page.keyboard.press('Escape');
-      const cursorRow = () => page.locator('.git-diff-line').evaluateAll(lines => lines.findIndex(line => line.classList.contains('cm-activeLine')));
+      const cursorRow = () => page.locator('.git-diff-line').evaluateAll(lines => lines.findIndex(line => line.contains(document.getSelection()?.focusNode)));
       await page.keyboard.type('gg2j');
       assert.equal(await cursorRow(), 2, 'Vim applies counts to vertical motions');
       await patchBuffer(page).press('k');
@@ -469,23 +469,40 @@ test('A Git tab that opens again draws the layout the last one was left at', { t
     const { repo, git } = repoIn(home, env, 'layout');
     writeFileSync(join(repo, 'note.txt'), 'one\n');
     git('add', '.'); git('commit', '-qm', 'initial commit');
-    writeFileSync(join(repo, 'note.txt'), 'two\n');
+    writeFileSync(join(repo, 'note.txt'), 'long patch line '.repeat(40).trimEnd() + '\n');
     await readRepo(page, repo, 'layout');
     const divider = page.locator('.git-divider');
     await divider.focus();
     await page.keyboard.press('ArrowRight');
+    await sectionFiles(page, '未暂存').filter({ hasText: 'note.txt' }).click();
+    const addedLine = page.locator('.git-diff-line.add');
+    const measureLine = () => addedLine.evaluate(line => {
+      const scroller = line.closest('.cm-scroller');
+      return { height: line.getBoundingClientRect().height, overflows: scroller.scrollWidth > scroller.clientWidth };
+    });
+    const wrap = page.getByRole('button', { name: '长行折行' });
+    const { height: unwrappedHeight } = await measureLine();
+    assert.equal(await wrap.getAttribute('aria-pressed'), 'false');
+    await until(() => measureLine().then(({ overflows }) => overflows));
+    await wrap.press('Enter');
+    await until(() => measureLine().then(({ height, overflows }) => height > unwrappedHeight && !overflows));
+    assert.equal(await wrap.getAttribute('aria-pressed'), 'true');
+    await wrap.click();
+    await until(() => measureLine().then(({ height, overflows }) => height === unwrappedHeight && overflows));
+    await wrap.click();
     await gitRail(page).locator('summary', { hasText: '未暂存' }).click();
     const railWidth = () => gitRail(page).evaluate((rail) => Math.round(rail.getBoundingClientRect().width));
     assert.equal(await railWidth(), 280, 'the divider steps the list 20px wider');
     // The layout is written for the window rather than for the tab that changed it, so the tab that opens next reads it.
     await until(async () => (await page.evaluate(() => JSON.parse(localStorage.getItem('git-layout'))?.folded ?? [])).includes('unstaged'));
     assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('git-layout'))),
-      { railShown: true, railWidth: 280, folded: ['unstaged'] });
+      { railShown: true, railWidth: 280, folded: ['unstaged'], wrap: true });
     await page.locator('.sidebar-tab:has([aria-selected=true]) .close-tab').click();
     await openView(page, 'Git');
     await mainBranch(page).waitFor();
     assert.equal(await railWidth(), 280, 'the width is the one the last tab was left at');
     assert.equal(await gitRail(page).locator('details[data-stage=unstaged]').evaluate((details) => details.open), false, 'the section folded before stays folded');
+    assert.equal(await wrap.getAttribute('aria-pressed'), 'true', 'the new tab keeps the wrapping preference');
   }));
 
 test('the preview patch answers vim motions', { timeout: caseTimeout }, async (t) => {
@@ -531,11 +548,13 @@ test('the preview patch answers vim motions', { timeout: caseTimeout }, async (t
     }), 'the Vim command line uses the Git theme');
     await page.keyboard.press('Escape');
     await command.waitFor({ state: 'hidden' });
-    const cursorAt = () => page.locator('.git-diff-line').evaluateAll(lines => lines.findIndex(line => line.classList.contains('cm-activeLine')));
-    const colOf = () => page.evaluate(() => {
-      const line = document.querySelector('.git-diff .cm-activeLine');
+    assert.equal(await page.locator('.git-diff .cm-activeLine').count(), 0);
+    const cursorAt = () => page.locator('.git-diff-line').evaluateAll(lines => lines.findIndex(line => line.contains(document.getSelection()?.focusNode)));
+    const colOf = () => page.locator('.git-diff-line').evaluateAll(lines => {
       const selection = document.getSelection();
-      if (!line || !selection?.focusNode || !line.contains(selection.focusNode)) return -1;
+      if (!selection?.focusNode) return -1;
+      const line = lines.find(line => line.contains(selection.focusNode));
+      if (!line) return -1;
       const range = document.createRange();
       range.selectNodeContents(line);
       range.setEnd(selection.focusNode, selection.focusOffset);

@@ -1,8 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { CSSProperties, UIEvent } from 'react';
 import { createRoot } from 'react-dom/client';
-import { EditorSelection, EditorState, StateField, type Text } from '@codemirror/state';
-import { Decoration, drawSelection, EditorView, highlightActiveLine } from '@codemirror/view';
+import { Compartment, EditorSelection, EditorState, StateField, type Text } from '@codemirror/state';
+import { Decoration, drawSelection, EditorView } from '@codemirror/view';
 import { Vim, vim } from '@replit/codemirror-vim';
 import type { FileClick, WorkspaceActive } from '@lengmoxxl/sdk';
 import type { TabRecord, UiContext } from '@lengmoxxl/sdk/channel';
@@ -17,8 +17,8 @@ const stages: Record<Stage, string> = { conflicted: '冲突', staged: '已暂存
 
 // The page's layout is a habit of the reader rather than of a repository, so one store holds it for every workspace: a
 // width or a folded section changed in one Git tab is drawn by the others as well, and outlives them.
-type PageLayout = { railShown: boolean; railWidth: number; folded: Stage[] };
-const layoutDefaults: PageLayout = { railShown: true, railWidth: 260, folded: [] };
+type PageLayout = { railShown: boolean; railWidth: number; folded: Stage[]; wrap: boolean };
+const layoutDefaults: PageLayout = { railShown: true, railWidth: 260, folded: [], wrap: false };
 const layoutKey = 'git-layout';
 const layoutListeners = new Set<() => void>();
 let layoutHeld: PageLayout | undefined;
@@ -182,7 +182,6 @@ const patchTheme = EditorView.theme({
   '.cm-line': { padding: '0 8px', position: 'relative' },
   // CodeMirror draws the selection behind the line text, so paint the row below it.
   '.cm-line::before': { content: '""', position: 'absolute', inset: 0, zIndex: -10, pointerEvents: 'none', backgroundColor: 'var(--git-patch-line-background, transparent)' },
-  '.cm-activeLine::before': { backgroundColor: 'color-mix(in srgb, var(--git-patch-line-background, transparent), var(--wc-foreground) 5%)' },
   '&.cm-editor.cm-focused .cm-fat-cursor': { backgroundColor: 'var(--wc-cursor)' },
   '&.cm-editor:not(.cm-focused) .cm-fat-cursor': { outlineColor: 'var(--wc-cursor)' },
   '&.cm-editor.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground': { backgroundColor: 'var(--wc-selection)' },
@@ -220,11 +219,18 @@ function DiffPreview({ context, machine, root, comparison }: { context: UiContex
   const openTarget = useRef<(target: PatchTarget) => void>(undefined);
   useLayoutEffect(() => {
     const file = absolute(root, comparison.path);
+    const wrapping = new Compartment();
+    const noWrapping: [] = [];
+    const wrappingExtension = () => readLayout().wrap ? EditorView.lineWrapping : noWrapping;
     const view = new EditorView({ parent: element.current!, extensions: [
-      vim(), drawSelection(), highlightActiveLine(), patchIndex, patchTheme,
+      vim(), drawSelection(), patchIndex, patchTheme, wrapping.of(wrappingExtension()),
       EditorState.readOnly.of(true), EditorState.allowMultipleSelections.of(true), EditorState.lineSeparator.of('\n'),
       EditorView.editable.of(false), EditorView.contentAttributes.of({ tabindex: '0', 'aria-label': 'Git 补丁' }),
     ] });
+    const offLayout = watchLayout(() => {
+      const extension = wrappingExtension();
+      if (extension !== wrapping.get(view.state)) view.dispatch({ effects: wrapping.reconfigure(extension) });
+    });
     const focused = document.activeElement;
     if (!(focused instanceof HTMLElement && ['INPUT', 'TEXTAREA'].includes(focused.tagName))) {
       view.focus();
@@ -266,6 +272,7 @@ function DiffPreview({ context, machine, root, comparison }: { context: UiContex
     return () => {
       alive = false;
       off();
+      offLayout();
       offOpenFile();
       openTarget.current = undefined;
       patchActions.delete(view);
@@ -296,7 +303,7 @@ function Repository({ context, terminal, activation, autoRefresh }: { context: U
   const [toolbarRead, setToolbarRead] = useState(0);
   const [loading, setLoading] = useState(false);
   const [opened, setOpened] = useState<string | null>(null);
-  const { railShown, railWidth, folded } = useSyncExternalStore(watchLayout, readLayout);
+  const { railShown, railWidth, folded, wrap } = useSyncExternalStore(watchLayout, readLayout);
   // Whether the keys slid the hidden list out, as the pointer does: the slide goes away with the file it chose.
   const [railPeek, setRailPeek] = useState(false);
   // The row the rail's keys hold, named by the row's own key, so a read that redraws the list leaves it on that row.
@@ -477,7 +484,7 @@ function Repository({ context, terminal, activation, autoRefresh }: { context: U
       { keys: 'h', run: out },
       { keys: '<Left>', run: out },
     ], {
-      ignore: (event) => pressIn(event, '.git-divider') || pressIn(event, '.git-diff'),
+      ignore: (event) => pressIn(event, '.git-divider, .git-diff') || (event.key === 'Enter' && pressIn(event, '.git-toolbar button')),
     });
     return () => { panel.removeEventListener('wangcai:shown', regain); panel.removeEventListener('focusin', notePane); unbind(); };
   });
@@ -486,6 +493,9 @@ function Repository({ context, terminal, activation, autoRefresh }: { context: U
       <span className="git-branch" title={overview?.upstream}>{overview?.branch}
         {overview?.ahead ? <b> ↑{overview.ahead}</b> : null}{overview?.behind ? <i> ↓{overview.behind}</i> : null}</span>
       <span className="git-spacer" />
+      <button className="git-icon" aria-label="长行折行" title="长行折行" aria-pressed={wrap} onClick={() => writeLayout({ wrap: !readLayout().wrap })}>
+        <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3.5h11M2.5 6.5h8a3 3 0 0 1 0 6h-3m2-2-2 2 2 2M2.5 9.5h2"/></svg>
+      </button>
       <button className="git-icon" aria-label="切换 Git 列表" aria-pressed={railShown} onClick={() => { setRailPeek(false); writeLayout({ railShown: !railShown }); }}>
         <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3.5h11v9h-11zM6 3.5v9"/></svg>
       </button>

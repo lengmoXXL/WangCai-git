@@ -60,7 +60,7 @@ test('gd opens the patch comparison and gf opens the worktree file in the editor
       await until(() => page.evaluate(() => document.activeElement?.closest('.git-rail') !== null));
       await page.keyboard.press('l');
       await until(() => buffer.evaluate(el => el === document.activeElement));
-      assert.ok(await hunk.evaluate(el => el.classList.contains('cm-activeLine')), 'returning from the rail keeps the patch caret');
+      assert.ok(await hunk.evaluate(el => el.contains(document.getSelection()?.focusNode)), 'returning from the rail keeps the patch caret');
       await page.keyboard.type('gd');
 
       const gear = page.getByRole('button', { name: '差异设置' });
