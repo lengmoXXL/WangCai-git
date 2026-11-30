@@ -135,23 +135,27 @@ const patchMarks = {
 
 function indexPatch(doc: Text) {
   const marks = [];
-  const newLines: Array<number | undefined> = [];
+  const jumpLines: Array<number | undefined> = [];
   let next: number | undefined;
   let deleted = false, created = false;
   for (let number = 1; number <= doc.lines; number++) {
     const { text, from } = doc.line(number);
     let kind: keyof typeof patchMarks = 'meta';
     if (text.startsWith('diff ')) next = undefined;
-    const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(text);
+    const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(text);
     if (hunk) {
-      next = Number(hunk[1]);
+      const [, newStart, newCount] = hunk;
+      // An empty range starts at the line before the deletion.
+      next = Number(newStart) + (newCount === '0' ? 1 : 0);
       kind = 'hunk';
-      newLines[number] = next || undefined;
+      jumpLines[number] = next;
     } else if (next !== undefined) {
-      if (text.startsWith('-')) kind = 'del';
-      else if (text.startsWith('+') || text.startsWith(' ') || text === '') {
+      if (text.startsWith('-')) {
+        kind = 'del';
+        jumpLines[number] = next;
+      } else if (text.startsWith('+') || text.startsWith(' ') || text === '') {
         kind = text.startsWith('+') ? 'add' : 'ctx';
-        newLines[number] = next++;
+        jumpLines[number] = next++;
       }
     } else {
       deleted ||= text.startsWith('deleted file mode ');
@@ -159,7 +163,7 @@ function indexPatch(doc: Text) {
     }
     marks.push(patchMarks[kind].range(from));
   }
-  return { marks: Decoration.set(marks), newLines, deleted: deleted && !created };
+  return { marks: Decoration.set(marks), jumpLines, deleted: deleted && !created };
 }
 
 const patchIndex = StateField.define<ReturnType<typeof indexPatch>>({
@@ -243,10 +247,10 @@ function DiffPreview({ context, machine, root, comparison }: { context: UiContex
     };
     const open = (target: PatchTarget) => {
       const { doc, selection } = view.state;
-      const { newLines, deleted } = view.state.field(patchIndex);
+      const { jumpLines, deleted } = view.state.field(patchIndex);
       const patchAvailable = hasCurrentPatch(current);
-      const line = patchAvailable ? newLines[doc.lineAt(selection.main.head).number] : undefined;
-      if (target === 'file') openInEditor(context, machine, file, comparison.source === 'commit' || comparison.source === 'staged' ? undefined : line);
+      const line = patchAvailable ? jumpLines[doc.lineAt(selection.main.head).number] : undefined;
+      if (target === 'file') openInEditor(context, machine, file, comparison.source === 'staged' ? undefined : line);
       else if (patchAvailable) openInEditor(context, machine, comparisonUri(root, comparison, deleted), line);
     };
     patchActions.set(view, open);
