@@ -87,7 +87,7 @@ function CommitRow({ commit, context, terminal, root, selected, cursor, toggle, 
     let alive = true;
     setError('');
     void context.ui.request<GitFile[]>('files', { terminal, root, rev: commit.sha }).then(value => { if (alive) setFiles(value); })
-      .catch((error: Error) => { if (alive) setError(error.message); });
+      .catch((error: Error) => { if (alive) { setError(error.message); context.notify.error(error.message); } });
     return () => { alive = false; };
   }, [selected, context, terminal, root, commit.sha, files]);
   const [tip, setTip] = useState<{ top: number; left: number }>();
@@ -115,7 +115,7 @@ function CommitRow({ commit, context, terminal, root, selected, cursor, toggle, 
       </div>}
     </div>
     {selected && <div className="git-commit-files" data-commit={row}>
-      {error ? <div className="git-note" role="alert">{error}</div> : !files ? <div className="git-note">正在读取…</div>
+      {!files ? <div className="git-note">{error ? '读取失败，重新展开重试' : '正在读取…'}</div>
         : files.length ? files.map(file => <FileRow key={file.path} file={file} row={rowKey.commitFile(commit.sha, file.path)} cursor={cursor} select={() => select({ ...file, source: 'commit', rev: commit.sha })} />)
         : <div className="git-note">没有文件改动</div>}
     </div>}
@@ -263,15 +263,17 @@ function DiffPreview({ context, machine, root, comparison }: { context: UiContex
     const id = crypto.randomUUID();
     const off = context.ui.subscribe<DiffUpdate>('diff-updated', update => {
       if (!alive || update.id !== id) return;
+      if (update.watchError && update.watchError !== current.watchError) context.notify.error(`无法监听改动：${update.watchError}`);
       if (update.patch !== undefined) {
         updatePatch(view, update.patch);
         report({ empty: !update.patch, error: undefined, watchError: update.watchError });
       } else {
+        if (update.error && update.error !== current.error) context.notify.error(update.error);
         report({ error: update.error ?? current.error, watchError: update.watchError });
       }
     });
     void context.ui.request('open-diff', { id, machine, root, comparison }).catch(problem => {
-      if (alive) report({ error: problem.message });
+      if (alive) { report({ error: problem.message }); context.notify.error(problem.message); }
     });
     return () => {
       alive = false;
@@ -294,9 +296,9 @@ function DiffPreview({ context, machine, root, comparison }: { context: UiContex
         <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 2.5h6l3 3v8h-9zM9.5 2.5v3h3M5.5 8.5h5m-5 2.5h5"/></svg>
       </button>
     </div>
-    {watchError && watchError !== error && <div className="git-note" role="alert">无法监听改动：{watchError}</div>}
-    {error && <div className="git-note" role="alert">{error}</div>}
-    {empty === undefined ? !error && <div className="git-note">正在读取…</div> : empty && <div className="git-note">无改动</div>}
+    {empty === undefined ? <div className="git-note">{error ? '读取失败，重新选择文件重试' : '正在读取…'}</div>
+      : (error || watchError) ? <div className="git-note" role="status">{error ? '读取失败，重新选择文件重试' : '无法监听改动，内容可能过期'}</div>
+      : empty ? <div className="git-note">无改动</div> : null}
     <div className="git-patch-buffer" ref={element} />
   </div>;
 }
@@ -328,6 +330,13 @@ function Repository({ context, terminal, activation, autoRefresh }: { context: U
   useEffect(() => {
     const current = ++generation.current;
     setLoading(true); paging.current = false; setError('');
+    // A poll that keeps finding the same failure reports it once, not once per poll.
+    let reported = '';
+    const fail = (message: string) => {
+      setError(message);
+      if (reported !== message) context.notify.error(message);
+      reported = message;
+    };
     // The page follows the machine by asking git for the repository again: the index holds each file's stat data, so a
     // repeated status reads what changed instead of the whole tree. A read that finds the repository the last one did
     // is left alone, so a poll of an unchanged tree redraws nothing.
@@ -339,10 +348,10 @@ function Repository({ context, terminal, activation, autoRefresh }: { context: U
         if ('error' in value) {
           lastRead.current = '';
           setOverview(undefined);
-          setError(value.error);
+          fail(value.error);
           return;
         }
-        setError('');
+        setError(''); reported = '';
         const text = JSON.stringify(value);
         if (!forced && text === lastRead.current) return;
         lastRead.current = text;
@@ -351,7 +360,7 @@ function Repository({ context, terminal, activation, autoRefresh }: { context: U
         setOverview(value);
       }).catch((error: Error) => {
         if (current !== generation.current) return;
-        setError(error.message);
+        fail(error.message);
       })
         .finally(() => {
           busy.current = false;
@@ -368,7 +377,7 @@ function Repository({ context, terminal, activation, autoRefresh }: { context: U
     paging.current = true;
     void context.ui.request<History>('history', { terminal, root: overview.root, head: overview.head, skip: overview.commits.length }).then(value => {
       if (current === generation.current) setOverview(previous => ({ ...previous!, commits: [...previous!.commits, ...value.commits], hasMore: value.hasMore }));
-    }).catch((error: Error) => { if (current === generation.current) setError(error.message); })
+    }).catch((error: Error) => { if (current === generation.current) { setError(error.message); context.notify.error(error.message); } })
       .finally(() => { paging.current = false; });
   };
   const endReached = (event: UIEvent<HTMLElement>) => {
@@ -507,8 +516,8 @@ function Repository({ context, terminal, activation, autoRefresh }: { context: U
         <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><path d="M12.8 6.2A5 5 0 1 0 13 9"/><path d="M13.2 3v3.4h-3.4"/></svg>
       </button>
     </header>
-    {error && <div className="git-note" role="alert">{error}</div>}
-    {!overview ? !error && <div className="git-note">正在读取 Git…</div>
+    {overview && error && <div className="git-note" role="status">读取失败，点击刷新重试</div>}
+    {!overview ? <div className="git-note">{error ? '读取失败，点击刷新重试' : '正在读取 Git…'}</div>
       : <div className="git-body" ref={body} data-rail={railShown ? 'shown' : 'hidden'} data-peek={railPeek ? '' : undefined} style={{ '--rail-width': `${railWidth}px` } as CSSProperties}>
         <div className="git-rail-wrap">
           <nav className="git-rail" aria-label="Git 改动与历史" onScroll={endReached} onWheel={endReached}

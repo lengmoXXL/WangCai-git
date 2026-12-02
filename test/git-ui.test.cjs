@@ -238,8 +238,10 @@ test('an open patch follows worktree saves and index changes with status polling
 
       writeFileSync(statusFailure, '');
       await page.evaluate(() => window.wangcai.call('request', 'patch-workspace', 'rename'));
-      const statusError = page.getByRole('alert').filter({ hasText: 'Workspace temporarily unavailable' });
+      const statusError = page.locator('.notification.error').filter({ hasText: 'Workspace temporarily unavailable' });
       await statusError.waitFor();
+      // The card also lands in the plugin's log, which outlives the card's own few seconds on screen.
+      await until(() => readFileSync(join(home, '.local/share/wangcai/logs/git.log'), 'utf8').includes('Workspace temporarily unavailable'));
       assert.equal(await cursorRow(), row, 'a workspace rename and failed status refresh keep the selected patch');
 
       rmSync(dir, { recursive: true });
@@ -267,8 +269,9 @@ test('an open patch follows worktree saves and index changes with status polling
       const indexData = readFileSync(index);
       await scroller.evaluate(element => { element.scrollTop = 400; });
       writeFileSync(index, 'invalid');
-      const patchError = diff.getByRole('alert').filter({ hasText: /index file/ });
+      const patchError = page.locator('.notification.error').filter({ hasText: /index file/ });
       await patchError.first().waitFor();
+      await until(() => readFileSync(join(home, '.local/share/wangcai/logs/git.log'), 'utf8').includes('index file'));
       await added('+line 1').waitFor({ state: 'attached' });
       assert.ok(await scroller.evaluate(element => element.scrollTop > 0), 'a read failure keeps the last patch and its scroll position');
       writeFileSync(index, indexData);
@@ -367,6 +370,63 @@ test('an open patch follows worktree saves and index changes with status polling
     rmSync(provider, { recursive: true });
   }
 });
+
+// A failed read must not leave a blank panel behind: each panel keeps a small cue that names its own way back, and
+// the cue outlives the error card's few seconds on screen.
+test('a failed read keeps a retry cue instead of a blank panel', { timeout: caseTimeout }, () => withHome('wangcai-git-failure',
+  gitListsNoAutoRefresh, async ({ home, env, open }) => {
+    const { page } = await open();
+    await openView(page, 'Git');
+    await noTerminal(page).waitFor();
+    await createWorkspace(page);
+    const { repo, git } = repoIn(home, env, 'repo');
+    writeFileSync(join(repo, 'a.ts'), 'const a = 1;\n');
+    writeFileSync(join(repo, 'b.ts'), 'const b = 1;\n');
+    git('add', '.'); git('commit', '-qm', 'initial commit');
+    const initialSha = git('rev-list', '--max-parents=0', 'HEAD').trim();
+    writeFileSync(join(repo, 'a.ts'), 'const a = 2;\n');
+    git('commit', '-qam', 'second commit');
+    writeFileSync(join(repo, 'a.ts'), 'const a = 3;\n');
+    writeFileSync(join(repo, 'b.ts'), 'const b = 2;\n');
+
+    // The shell starts outside any repository, so the overview read fails and the page keeps its cue.
+    const overviewCue = page.getByText('读取失败，点击刷新重试', { exact: true });
+    await overviewCue.waitFor();
+    const card = page.locator('.notification.error').first();
+    await card.waitFor();
+    await card.waitFor({ state: 'hidden', timeout: 15000 });
+    assert.ok(await overviewCue.isVisible(), 'the overview cue outlives the error card');
+
+    // Entering the repository recovers the page through the read a workspace rename triggers.
+    await run(page, `cd '${repo}'`);
+    await terminalShows(page, 'repo');
+    await mainBranch(page).waitFor();
+    assert.equal(await overviewCue.count(), 0);
+
+    // A Git directory moved away fails a never-opened commit's file read and the patch read; the overview stays.
+    // The fresh read opened the newest commit by itself, so wait for its files before breaking the repository.
+    await commitFiles(page).first().waitFor();
+    const stash = join(home, 'git-stash');
+    renameSync(join(repo, '.git'), stash);
+    const olderRow = page.locator(`.git-commit-row[data-row="commit:${initialSha}"]`);
+    await olderRow.click();
+    const commitCue = page.locator('.git-commit-files').getByText('读取失败，重新展开重试', { exact: true });
+    await commitCue.waitFor();
+    await sectionFiles(page, '未暂存').filter({ hasText: 'a.ts' }).click();
+    const diffCue = page.locator('.git-diff').getByText('读取失败，重新选择文件重试', { exact: true });
+    await diffCue.waitFor();
+
+    // Each panel recovers the way its cue names: the commit reads again on a fresh expand, the patch on a fresh choice.
+    renameSync(stash, join(repo, '.git'));
+    await olderRow.click();
+    await olderRow.click();
+    await page.locator(`.git-commit-files[data-commit="commit:${initialSha}"] .git-file`).first().waitFor();
+    assert.equal(await commitCue.count(), 0);
+    await sectionFiles(page, '未暂存').filter({ hasText: 'b.ts' }).click();
+    await sectionFiles(page, '未暂存').filter({ hasText: 'a.ts' }).click();
+    await page.locator('.git-diff-line.add').getByText('+const a = 3;', { exact: true }).waitFor();
+    assert.equal(await diffCue.count(), 0);
+  }));
 
 test('The rail answers hjkl, folds sections and toggles commits', { timeout: caseTimeout }, () => withGitApp('wangcai-git-keys',
   gitLists,

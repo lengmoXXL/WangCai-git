@@ -56,7 +56,6 @@
 .git-commit-files { padding-bottom: 4px; }
 .git-board { flex: 1; min-width: 0; display: flex; padding: 8px 8px 8px 0; overflow-x: auto; }
 .git-note { padding: 12px; color: var(--wc-muted); white-space: pre-wrap; overflow-wrap: anywhere; }
-.git-note[role=alert] { color: var(--wc-red); }
 .git-board > .git-note { align-self: flex-start; max-width: 100%; }
 .git-diff { flex: 1; display: flex; flex-direction: column; min-width: 0; overflow: hidden; isolation: isolate; border: 1px solid var(--wc-border); border-radius: var(--wc-pane-corner, 8px); font-family: monospace; line-height: 1.5; }
 .git-diff-head { flex-shrink: 0; display: flex; align-items: center; gap: 4px; padding: 1px 6px 1px 8px; background: var(--wc-surface); border-bottom: 1px solid var(--wc-border); }
