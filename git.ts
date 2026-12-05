@@ -6,6 +6,9 @@ export type RunGit = (cwd: string, args: string[], unset?: string[]) => Promise<
 type Git = (args: string[]) => Promise<Buffer>;
 const logFormat = '%H%x00%an%x00%at%x00%D%x00%s';
 
+// Git translates its messages, so the one message readOverview reads is taken with no locale in the environment.
+const untranslated = ['LANG', 'LANGUAGE', 'LC_ALL', 'LC_MESSAGES'];
+
 const gitOf = (cwd: string, run: RunGit): Git => async (args) => {
   const result = await run(cwd, args);
   if (result.code !== 0) throw new Error(result.stderr.trim() || `git ${args[0]} failed (${result.code})`);
@@ -28,8 +31,9 @@ const log = async (git: Git, head: string, skip = 0): Promise<History> => {
 };
 
 export async function readOverview(cwd: string, run: RunGit): Promise<OverviewRead> {
-  const location = await run(cwd, ['rev-parse', '--show-toplevel']);
-  if (location.code !== 0) return { error: location.stderr.trim() || `git rev-parse failed (${location.code})` };
+  const location = await run(cwd, ['rev-parse', '--show-toplevel'], untranslated);
+  // A directory outside any repository is an ordinary place to be, so the page says so instead of reporting a failure.
+  if (location.code !== 0) return /not a git repository/.test(location.stderr) ? { repository: false } : { error: location.stderr.trim() || `git rev-parse failed (${location.code})` };
   const root = location.stdout.toString().replace(/\n$/, '');
   const git = gitOf(cwd, run);
   const fields = (await git(['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all'])).toString().split('\0');

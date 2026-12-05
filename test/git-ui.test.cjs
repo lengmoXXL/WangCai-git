@@ -371,6 +371,25 @@ test('an open patch follows worktree saves and index changes with status polling
   }
 });
 
+test('a directory outside any repository is not a failure', { timeout: caseTimeout }, () => withGitApp('wangcai-git-outside',
+  gitListsNoAutoRefresh,
+  async ({ home, env, page }) => {
+    const { repo, git } = repoIn(home, env, 'repo');
+    writeFileSync(join(repo, 'a.ts'), 'const a = 1;\n');
+    git('add', '.'); git('commit', '-qm', 'initial commit');
+
+    // The shell starts in the home directory, which holds the repository rather than being inside it.
+    const outsideNote = page.getByText('当前目录不是 Git 仓库', { exact: true });
+    await outsideNote.waitFor();
+    assert.equal(await page.locator('.notification.error').count(), 0, 'a directory outside any repository reports no error');
+
+    // Entering the repository draws it through the read a workspace rename triggers, with no refresh of its own.
+    await run(page, `cd '${repo}'`);
+    await terminalShows(page, 'repo');
+    await mainBranch(page).waitFor();
+    assert.equal(await outsideNote.count(), 0);
+  }));
+
 // A failed read must not leave a blank panel behind: each panel keeps a small cue that names its own way back, and
 // the cue outlives the error card's few seconds on screen.
 test('a failed read keeps a retry cue instead of a blank panel', { timeout: caseTimeout }, () => withHome('wangcai-git-failure',
@@ -389,22 +408,34 @@ test('a failed read keeps a retry cue instead of a blank panel', { timeout: case
     writeFileSync(join(repo, 'a.ts'), 'const a = 3;\n');
     writeFileSync(join(repo, 'b.ts'), 'const b = 2;\n');
 
-    // The shell starts outside any repository, so the overview read fails and the page keeps its cue.
+    // Entering the repository draws it through the read a workspace rename triggers, with no refresh of its own.
+    await run(page, `cd '${repo}'`);
+    await terminalShows(page, 'repo');
+    await mainBranch(page).waitFor();
+
+    // The fresh read opened the newest commit by itself, so its files are read before the repository is broken.
+    await commitFiles(page).first().waitFor();
+
+    // A repository git cannot read is a failure: the page reports it and keeps the cue that names its way back.
+    const config = join(repo, '.git', 'config');
+    const configData = readFileSync(config);
+    writeFileSync(config, '[broken\n');
+    await refreshGit(page).click();
     const overviewCue = page.getByText('读取失败，点击刷新重试', { exact: true });
     await overviewCue.waitFor();
     const card = page.locator('.notification.error').first();
     await card.waitFor();
     await card.waitFor({ state: 'hidden', timeout: 15000 });
     assert.ok(await overviewCue.isVisible(), 'the overview cue outlives the error card');
-
-    // Entering the repository recovers the page through the read a workspace rename triggers.
-    await run(page, `cd '${repo}'`);
-    await terminalShows(page, 'repo');
-    await mainBranch(page).waitFor();
+    writeFileSync(config, configData);
+    writeFileSync(join(repo, 'recovered.ts'), 'const recovered = true;\n');
+    await refreshGit(page).click();
+    // The file written while the repository was unreadable shows that the refresh read the repository again.
+    await sectionFiles(page, '未跟踪').filter({ hasText: 'recovered.ts' }).waitFor();
     assert.equal(await overviewCue.count(), 0);
 
     // A Git directory moved away fails a never-opened commit's file read and the patch read; the overview stays.
-    // The fresh read opened the newest commit by itself, so wait for its files before breaking the repository.
+    // The failed read dropped the overview, so the recovered page reads the newest commit's files again.
     await commitFiles(page).first().waitFor();
     const stash = join(home, 'git-stash');
     renameSync(join(repo, '.git'), stash);

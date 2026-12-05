@@ -21,7 +21,7 @@ export interface Overview extends History {
   changes: Change[];
   truncated: boolean;
 }
-export type OverviewRead = Overview | { error: string };
+export type OverviewRead = Overview | { repository: false } | { error: string };
 export type Comparison = GitFile & ({ source: Stage } | { source: 'commit'; rev: string })
 export interface OverviewRequest { terminal: WorkspaceActive }
 export interface HistoryRequest { terminal: WorkspaceActive; root: string; head: string; skip: number }

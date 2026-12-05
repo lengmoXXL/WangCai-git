@@ -305,6 +305,7 @@ function DiffPreview({ context, machine, root, comparison }: { context: UiContex
 
 function Repository({ context, terminal, activation, autoRefresh }: { context: UiContext; terminal: WorkspaceActive; activation: number; autoRefresh: boolean }) {
   const [overview, setOverview] = useState<Overview>();
+  const [outside, setOutside] = useState(false);
   const [error, setError] = useState('');
   const [toolbarRead, setToolbarRead] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -348,10 +349,18 @@ function Repository({ context, terminal, activation, autoRefresh }: { context: U
         if ('error' in value) {
           lastRead.current = '';
           setOverview(undefined);
+          setOutside(false);
           fail(value.error);
           return;
         }
-        setError(''); reported = '';
+        if ('repository' in value) {
+          lastRead.current = '';
+          setOverview(undefined);
+          setOutside(true);
+          setError(''); reported = '';
+          return;
+        }
+        setOutside(false); setError(''); reported = '';
         const text = JSON.stringify(value);
         if (!forced && text === lastRead.current) return;
         lastRead.current = text;
@@ -517,7 +526,7 @@ function Repository({ context, terminal, activation, autoRefresh }: { context: U
       </button>
     </header>
     {overview && error && <div className="git-note" role="status">读取失败，点击刷新重试</div>}
-    {!overview ? <div className="git-note">{error ? '读取失败，点击刷新重试' : '正在读取 Git…'}</div>
+    {!overview ? <div className="git-note">{error ? '读取失败，点击刷新重试' : outside ? '当前目录不是 Git 仓库' : '正在读取 Git…'}</div>
       : <div className="git-body" ref={body} data-rail={railShown ? 'shown' : 'hidden'} data-peek={railPeek ? '' : undefined} style={{ '--rail-width': `${railWidth}px` } as CSSProperties}>
         <div className="git-rail-wrap">
           <nav className="git-rail" aria-label="Git 改动与历史" onScroll={endReached} onWheel={endReached}
