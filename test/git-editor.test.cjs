@@ -4,7 +4,8 @@ const { execFileSync } = require('node:child_process');
 const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join, resolve } = require('node:path');
-const { openView, until, withHome } = require('@lengmoxxl/wangcai-testkit');
+const { until, withHome } = require('@lengmoxxl/wangcai-testkit');
+const { openGit } = require('./git-ui.cjs');
 
 test('gd opens the patch comparison and gf opens the worktree file in the editor', { timeout: 180000 }, async () => {
   const provider = mkdtempSync(join(tmpdir(), 'wangcai-git-editor-workspace-'));
@@ -46,7 +47,7 @@ test('gd opens the patch comparison and gf opens the worktree file in the editor
 
       const { page } = await open();
       await page.locator('.workspaces').getByText('Patch test').waitFor();
-      await openView(page, 'Git');
+      await openGit(page);
       await page.locator('.git-file[data-row="change:unstaged:app.ts"]').click();
       const buffer = page.locator('.git-diff .cm-content');
       const header = page.locator('.git-diff-head');

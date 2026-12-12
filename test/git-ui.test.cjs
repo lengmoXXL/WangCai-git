@@ -5,6 +5,7 @@ const { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, w
 const { tmpdir } = require('node:os');
 const { join, resolve } = require('node:path');
 const { until, withHome } = require('@lengmoxxl/wangcai-testkit');
+const { openGit } = require('./git-ui.cjs');
 
 // What a case does to the window's own chrome.
 //
@@ -36,18 +37,9 @@ const createWorkspace = async (page) => {
   await terminalShows(page, /\S/);
 };
 
-/** Opens a view in the sidebar, showing the sidebar first when it is off screen. */
-const openView = async (page, name) => {
-  const newTab = page.getByRole('button', { name: '新建侧栏标签页' });
-  if (!(await newTab.isVisible())) await page.getByRole('button', { name: '切换右侧栏' }).click();
-  await newTab.click();
-  await page.locator('#view-menu').getByRole('button', { name, exact: true }).click();
-};
-
 const directory = resolve(__dirname, '..');
 const caseTimeout = 180000;
-// The page reads the repository by itself every pollMilliseconds (ui.tsx), so a window meant to outlast one read is a
-// poll plus what that case needs.
+// Match the automatic refresh interval in repository.ts.
 const poll = 3000;
 
 // The file click the rail publishes when it opens a comparison, caught on the page instead of in a view of its own.
@@ -100,7 +92,7 @@ const withGitApp = (prefix, lists, body) => withHome(prefix, lists, async ({ hom
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
   page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
-  await openView(page, 'Git');
+  await openGit(page);
   await noTerminal(page).waitFor();
   await createWorkspace(page);
   await body({ home, env, page });
@@ -202,7 +194,7 @@ test('an open patch follows worktree saves and index changes with status polling
 
       const { page } = await open();
       await page.locator('.workspaces').getByText('Patch test').waitFor();
-      await openView(page, 'Git');
+      await openGit(page);
       await sectionFiles(page, '未暂存').filter({ hasText: 'tracked.ts' }).click();
       const added = (text) => page.locator('.git-diff-line.add').getByText(text, { exact: true });
       await added('+first save').waitFor();
@@ -395,7 +387,7 @@ test('a directory outside any repository is not a failure', { timeout: caseTimeo
 test('a failed read keeps a retry cue instead of a blank panel', { timeout: caseTimeout }, () => withHome('wangcai-git-failure',
   gitListsNoAutoRefresh, async ({ home, env, open }) => {
     const { page } = await open();
-    await openView(page, 'Git');
+    await openGit(page);
     await noTerminal(page).waitFor();
     await createWorkspace(page);
     const { repo, git } = repoIn(home, env, 'repo');
@@ -589,7 +581,7 @@ test('A Git tab that opens again draws the layout the last one was left at', { t
     assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('git-layout'))),
       { railShown: true, railWidth: 280, folded: ['unstaged'], wrap: true });
     await page.locator('.sidebar-tab:has([aria-selected=true]) .close-tab').click();
-    await openView(page, 'Git');
+    await openGit(page);
     await mainBranch(page).waitFor();
     assert.equal(await railWidth(), 280, 'the width is the one the last tab was left at');
     assert.equal(await gitRail(page).locator('details[data-stage=unstaged]').evaluate((details) => details.open), false, 'the section folded before stays folded');
@@ -624,7 +616,7 @@ test('the preview patch answers vim motions', { timeout: caseTimeout }, async (t
     page.on('pageerror', error => errors.push(error.message));
     page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
     await page.locator('.workspaces').getByText('Patch test').waitFor();
-    await openView(page, 'Git');
+    await openGit(page);
     await sectionFiles(page, '未暂存').filter({ hasText: 'app.ts' }).click();
     await page.locator('.git-diff-line.hunk').first().waitFor();
     await until(() => patchBuffer(page).evaluate(el => el === document.activeElement));

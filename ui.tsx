@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { CSSProperties, UIEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Compartment, EditorSelection, EditorState, StateField, type Text } from '@codemirror/state';
@@ -7,7 +7,8 @@ import { Vim, vim } from '@replit/codemirror-vim';
 import type { FileClick, WorkspaceActive } from '@lengmoxxl/sdk';
 import type { TabRecord, UiContext } from '@lengmoxxl/sdk/channel';
 import { bindKeys, pressIn } from '@lengmoxxl/sdk/keys';
-import type { Commit, Comparison, DiffUpdate, Font, GitFile, History, Overview, OverviewRead, Settings, Stage } from './shared';
+import type { Commit, Comparison, DiffUpdate, Font, GitFile, Settings, Stage } from './shared';
+import { useRepository, type RepositoryProps } from './repository';
 import './style.css';
 
 export const title = 'Git';
@@ -121,9 +122,6 @@ function CommitRow({ commit, context, terminal, root, selected, cursor, toggle, 
     </div>}
   </>;
 }
-
-// How long an open page waits between two reads of the repository, when `autoRefresh` is on.
-const pollMilliseconds = 3000;
 
 const patchMarks = {
   add: Decoration.line({ class: 'git-diff-line add' }),
@@ -303,95 +301,30 @@ function DiffPreview({ context, machine, root, comparison }: { context: UiContex
   </div>;
 }
 
-function Repository({ context, terminal, activation, autoRefresh }: { context: UiContext; terminal: WorkspaceActive; activation: number; autoRefresh: boolean }) {
-  const [overview, setOverview] = useState<Overview>();
-  const [outside, setOutside] = useState(false);
-  const [error, setError] = useState('');
-  const [toolbarRead, setToolbarRead] = useState(0);
-  const [loading, setLoading] = useState(false);
-  const [opened, setOpened] = useState<string | null>(null);
+function Repository(props: RepositoryProps) {
+  const { context, terminal } = props;
   const { railShown, railWidth, folded, wrap } = useSyncExternalStore(watchLayout, readLayout);
   // Whether the keys slid the hidden list out, as the pointer does: the slide goes away with the file it chose.
   const [railPeek, setRailPeek] = useState(false);
   // The row the rail's keys hold, named by the row's own key, so a read that redraws the list leaves it on that row.
   const [cursor, setCursor] = useState('');
   // The preview selection is independent of the row holding keyboard focus.
+  const [opened, setOpened] = useState<string | null>(null);
   const [comparison, setComparison] = useState<Comparison | null>(null);
+  const onRootChange = useCallback((first: string | null) => {
+    setOpened(first);
+    setComparison(null);
+  }, []);
+  const { overview, loading, error, refresh, loadOlder } = useRepository(props, onRootChange);
   const body = useRef<HTMLDivElement>(null);
   const lastPane = useRef<'history' | 'patch'>('history');
   const drag = useRef<{ origin: number; width: number }>(undefined);
   const railMinimum = 180;
   const railMaximum = Math.round((body.current?.clientWidth ?? 0) * 0.7);
   const clampWidth = (requested: number) => Math.round(Math.max(railMinimum, Math.min(railMaximum, requested)));
-  const generation = useRef(0);
-  const repositoryRoot = useRef('');
-  const busy = useRef(false); // a poll skips the read in flight instead of piling up
-  const lastRead = useRef(''); // what the last read found, as the text the next one is compared against
-  const paging = useRef(false);
-  useEffect(() => {
-    const current = ++generation.current;
-    setLoading(true); paging.current = false; setError('');
-    // A poll that keeps finding the same failure reports it once, not once per poll.
-    let reported = '';
-    const fail = (message: string) => {
-      setError(message);
-      if (reported !== message) context.notify.error(message);
-      reported = message;
-    };
-    // The page follows the machine by asking git for the repository again: the index holds each file's stat data, so a
-    // repeated status reads what changed instead of the whole tree. A read that finds the repository the last one did
-    // is left alone, so a poll of an unchanged tree redraws nothing.
-    const read = (forced: boolean) => {
-      if (!forced && busy.current) return;
-      busy.current = true;
-      void context.ui.request<OverviewRead>('overview', { terminal }).then(value => {
-        if (current !== generation.current) return;
-        if ('error' in value) {
-          lastRead.current = '';
-          setOverview(undefined);
-          setOutside(false);
-          fail(value.error);
-          return;
-        }
-        if ('repository' in value) {
-          lastRead.current = '';
-          setOverview(undefined);
-          setOutside(true);
-          setError(''); reported = '';
-          return;
-        }
-        setOutside(false); setError(''); reported = '';
-        const text = JSON.stringify(value);
-        if (!forced && text === lastRead.current) return;
-        lastRead.current = text;
-        if (repositoryRoot.current !== value.root) { setOpened(value.commits[0]?.sha ?? null); setComparison(null); }
-        repositoryRoot.current = value.root;
-        setOverview(value);
-      }).catch((error: Error) => {
-        if (current !== generation.current) return;
-        fail(error.message);
-      })
-        .finally(() => {
-          busy.current = false;
-          if (forced && current === generation.current) setLoading(false);
-        });
-    };
-    read(true);
-    const timer = autoRefresh ? setInterval(() => read(false), pollMilliseconds) : undefined;
-    return () => { clearInterval(timer); generation.current++; };
-  }, [context, terminal, toolbarRead, activation, autoRefresh]);
-  const loadOlder = () => {
-    if (!overview?.hasMore || loading || paging.current) return;
-    const current = generation.current;
-    paging.current = true;
-    void context.ui.request<History>('history', { terminal, root: overview.root, head: overview.head, skip: overview.commits.length }).then(value => {
-      if (current === generation.current) setOverview(previous => ({ ...previous!, commits: [...previous!.commits, ...value.commits], hasMore: value.hasMore }));
-    }).catch((error: Error) => { if (current === generation.current) { setError(error.message); context.notify.error(error.message); } })
-      .finally(() => { paging.current = false; });
-  };
   const endReached = (event: UIEvent<HTMLElement>) => {
     const rail = event.currentTarget;
-    if (rail.scrollHeight - rail.scrollTop - rail.clientHeight <= 80) loadOlder();
+    if (rail.scrollHeight - rail.scrollTop - rail.clientHeight <= 80) void loadOlder();
   };
   const summaryOf = (details: Element) => details.querySelector<HTMLElement>('summary');
   // The rail's rows as the page draws them: a folded section keeps the summary that reopens it and loses the rows
@@ -521,12 +454,12 @@ function Repository({ context, terminal, activation, autoRefresh }: { context: U
       <button className="git-icon" aria-label="切换 Git 列表" aria-pressed={railShown} onClick={() => { setRailPeek(false); writeLayout({ railShown: !railShown }); }}>
         <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3.5h11v9h-11zM6 3.5v9"/></svg>
       </button>
-      <button className="git-icon" aria-label="刷新 Git" disabled={loading} onClick={() => setToolbarRead(value => value + 1)}>
+      <button className="git-icon" aria-label="刷新 Git" disabled={loading} onClick={refresh}>
         <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><path d="M12.8 6.2A5 5 0 1 0 13 9"/><path d="M13.2 3v3.4h-3.4"/></svg>
       </button>
     </header>
     {overview && error && <div className="git-note" role="status">读取失败，点击刷新重试</div>}
-    {!overview ? <div className="git-note">{error ? '读取失败，点击刷新重试' : outside ? '当前目录不是 Git 仓库' : '正在读取 Git…'}</div>
+    {!overview ? <div className="git-note">{error ? '读取失败，点击刷新重试' : overview === null ? '当前目录不是 Git 仓库' : '正在读取 Git…'}</div>
       : <div className="git-body" ref={body} data-rail={railShown ? 'shown' : 'hidden'} data-peek={railPeek ? '' : undefined} style={{ '--rail-width': `${railWidth}px` } as CSSProperties}>
         <div className="git-rail-wrap">
           <nav className="git-rail" aria-label="Git 改动与历史" onScroll={endReached} onWheel={endReached}
