@@ -59,7 +59,6 @@ const commitFiles = (page) => gitRail(page).locator(`.git-commit-files ${gitFile
 const commitRows = (page) => gitRail(page).locator('.git-commit-row');
 const heldKey = (page) => gitRail(page).locator('[data-cursor]').getAttribute('data-row');
 const refreshGit = (page) => page.getByRole('button', { name: '刷新 Git' });
-const noTerminal = (page) => page.getByText('请选择一个已连接的终端', { exact: true });
 const mainBranch = (page) => page.locator('.git-branch').filter({ hasText: 'main' });
 
 // Points the terminal at a repository and has the page read it.
@@ -92,9 +91,8 @@ const withGitApp = (prefix, lists, body) => withHome(prefix, lists, async ({ hom
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
   page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
-  await openGit(page);
-  await noTerminal(page).waitFor();
   await createWorkspace(page);
+  await openGit(page);
   await body({ home, env, page });
   assert.deepEqual(errors, []);
 });
@@ -387,9 +385,8 @@ test('a directory outside any repository is not a failure', { timeout: caseTimeo
 test('a failed read keeps a retry cue instead of a blank panel', { timeout: caseTimeout }, () => withHome('wangcai-git-failure',
   gitListsNoAutoRefresh, async ({ home, env, open }) => {
     const { page } = await open();
-    await openGit(page);
-    await noTerminal(page).waitFor();
     await createWorkspace(page);
+    await openGit(page);
     const { repo, git } = repoIn(home, env, 'repo');
     writeFileSync(join(repo, 'a.ts'), 'const a = 1;\n');
     writeFileSync(join(repo, 'b.ts'), 'const b = 1;\n');
@@ -580,9 +577,13 @@ test('A Git tab that opens again draws the layout the last one was left at', { t
     await until(async () => (await page.evaluate(() => JSON.parse(localStorage.getItem('git-layout'))?.folded ?? [])).includes('unstaged'));
     assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('git-layout'))),
       { railShown: true, railWidth: 280, folded: ['unstaged'], wrap: true });
-    await page.locator('.sidebar-tab:has([aria-selected=true]) .close-tab').click();
+    // Closing the workspace takes the tab with it; the workspace created next opens it again on the same layout.
+    await page.locator('.workspace').first().click({ button: 'right' });
+    await page.getByRole('menuitem', { name: '关闭工作区', exact: true }).click();
+    await page.locator('.workspace').waitFor({ state: 'detached' });
+    await createWorkspace(page);
     await openGit(page);
-    await mainBranch(page).waitFor();
+    await readRepo(page, repo, 'layout');
     assert.equal(await railWidth(), 280, 'the width is the one the last tab was left at');
     assert.equal(await gitRail(page).locator('details[data-stage=unstaged]').evaluate((details) => details.open), false, 'the section folded before stays folded');
     assert.equal(await wrap.getAttribute('aria-pressed'), 'true', 'the new tab keeps the wrapping preference');
