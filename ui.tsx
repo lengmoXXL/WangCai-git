@@ -185,7 +185,10 @@ const patchTheme = EditorView.theme({
   // CodeMirror draws the selection behind the line text, so paint the row below it.
   '.cm-line::before': { content: '""', position: 'absolute', inset: 0, zIndex: -10, pointerEvents: 'none', backgroundColor: 'var(--git-patch-line-background, transparent)' },
   '&.cm-editor.cm-focused .cm-fat-cursor': { backgroundColor: 'var(--wc-cursor)' },
-  '&.cm-editor:not(.cm-focused) .cm-fat-cursor': { outlineColor: 'var(--wc-cursor)' },
+  '&.cm-editor:not(.cm-focused) .cm-fat-cursor': {
+    backgroundColor: 'color-mix(in srgb, var(--wc-cursor) 40%, transparent)',
+    outline: 'none',
+  },
   '&.cm-editor.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground': { backgroundColor: 'var(--wc-selection)' },
   '.cm-panels-bottom': { backgroundColor: 'var(--wc-surface)', color: 'var(--wc-foreground)', borderTop: '1px solid var(--wc-border)' },
   '.cm-vim-panel input': { color: 'inherit', caretColor: 'var(--wc-cursor)' },
