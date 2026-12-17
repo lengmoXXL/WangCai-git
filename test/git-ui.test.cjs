@@ -43,11 +43,11 @@ const caseTimeout = 180000;
 const poll = 3000;
 
 // The file click the rail publishes when it opens a comparison, caught on the page instead of in a view of its own.
-const catchClicks = (page) => page.evaluate(() => {
+const catchClicks = (page) => page.evaluate((topic) => {
   if (window.__clicks) { window.__clicks.length = 0; return; }
   window.__clicks = [];
-  window.wangcai.subscribe('onclick', (file) => window.__clicks.push(file));
-});
+  window.wangcai.subscribe(topic, (file) => window.__clicks.push(file));
+}, '\u001fwindow:onclick');
 const lastClick = (page) => page.evaluate(() => window.__clicks.at(-1));
 
 const gitFile = '.git-file';

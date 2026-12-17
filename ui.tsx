@@ -49,8 +49,8 @@ const absolute = (root: string, path: string) => `${root === '/' ? '' : root}/${
 
 // Handing a file to the editor is one protocol: the click that names it, then the view that reads it.
 const openInEditor = (context: UiContext, machine: WorkspaceActive['machine'], path: string, line?: number) => {
-  void context.global.publish('onclick', { type: 'file', machine, path, line } satisfies FileClick);
-  void context.global.publish('core:show-view', { plugin: 'editor' });
+  void context.window.publish('onclick', { type: 'file', machine, path, line } satisfies FileClick);
+  void context.window.publish('core:show-view', { plugin: 'editor' });
 };
 
 // The comparison as the resource the editor reads: git://<path>@<base>~<head>, the two sides named by revision or by
@@ -257,7 +257,7 @@ function DiffPreview({ context, machine, root, comparison }: { context: UiContex
     patchActions.set(view, open);
     openTarget.current = open;
     const pane = view.dom.closest('.git-diff');
-    const offOpenFile = context.global.subscribe('git:open-file', () => {
+    const offOpenFile = context.window.subscribe('git:open-file', () => {
       if (pane?.contains(document.activeElement) && pane.checkVisibility()) open('file');
     });
     let alive = true;
@@ -405,9 +405,9 @@ function Repository(props: RepositoryProps) {
   const shown = () => Boolean(body.current?.checkVisibility());
   // Ctrl+Shift+l enters the held file's patch, or toggles a commit/section row's list; Ctrl+Shift+h lands the keys back on the list.
   useEffect(() => {
-    const backToRail = context.global.subscribe('git:focus-rail', () => { if (shown()) leaveDiff(); });
-    const intoDiff = context.global.subscribe('git:focus-diff', () => { if (shown()) into(); });
-    const openFile = context.global.subscribe('git:open-file', () => {
+    const backToRail = context.window.subscribe('git:focus-rail', () => { if (shown()) leaveDiff(); });
+    const intoDiff = context.window.subscribe('git:focus-diff', () => { if (shown()) into(); });
+    const openFile = context.window.subscribe('git:open-file', () => {
       const active = document.activeElement;
       if (active?.closest('.git-rail') && body.current?.contains(active) && shown()) openHeldFile();
     });
