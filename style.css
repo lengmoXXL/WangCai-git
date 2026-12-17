@@ -4,7 +4,7 @@
 .git-page button:hover { background: var(--wc-overlay); }
 .git-page button:disabled { opacity: .5; cursor: default; }
 .git-page button:focus-visible, .git-page summary:focus-visible { outline: 2px solid var(--wc-accent); outline-offset: -2px; }
-.git-toolbar { display: flex; align-items: center; gap: 4px; height: 34px; padding: 0 6px; border-bottom: 1px solid var(--wc-border); }
+.git-toolbar { display: flex; align-items: center; gap: 4px; height: 29px; padding: 0 6px; border-bottom: 1px solid var(--wc-border); }
 .git-branch { flex-shrink: 0; display: flex; align-items: center; gap: 4px; height: 20px; padding: 0 8px; border: 1px solid var(--wc-border); border-radius: 10px; white-space: nowrap; }
 .git-branch b { color: var(--wc-green); font-weight: 400; }
 .git-branch i { color: var(--wc-red); font-style: normal; }
