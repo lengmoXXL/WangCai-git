@@ -15,9 +15,6 @@
 .git-body { --divider-width: 6px; position: relative; display: flex; flex: 1; min-height: 0; overflow: hidden; }
 .git-rail-wrap { display: flex; flex: 0 0 calc(var(--rail-width) + var(--divider-width)); min-width: 0; }
 .git-rail { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: auto; padding: 4px 0 8px; }
-/* The host styles one bar for the whole sidebar; the list takes the terminal's thin slider instead. */
-.git-rail { scrollbar-width: thin; scrollbar-color: transparent transparent; }
-.git-rail:hover { scrollbar-color: color-mix(in srgb, var(--wc-foreground) 20%, transparent) transparent; }
 .git-body[data-rail=hidden] .git-rail-wrap { position: absolute; top: 0; bottom: 0; left: 0; width: 12px; z-index: 3; }
 /* The keys bring a hidden list out the same way the pointer does, and the file they choose puts it back. */
 .git-body[data-rail=hidden] .git-rail-wrap:hover, .git-body[data-rail=hidden][data-peek] .git-rail-wrap { width: calc(var(--rail-width) + var(--divider-width)); }
