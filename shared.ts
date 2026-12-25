@@ -11,6 +11,8 @@ export interface Change extends GitFile {
 }
 export interface Commit { sha: string; author: string; time: number; subject: string; refs: string[] }
 export interface History { commits: Commit[]; hasMore: boolean }
+export const historyPageSize = 50;
+export const changeLimit = 1000;
 export interface Overview extends History {
   root: string;
   branch: string;

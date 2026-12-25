@@ -1,6 +1,6 @@
 import { posix } from 'node:path';
 import type { MachineConnection } from '@lengmoxxl/sdk';
-import type { Commit, Comparison, FilesRequest, GitFile, History, HistoryRequest, Overview, OverviewRead } from './shared';
+import { changeLimit, historyPageSize, type Commit, type Comparison, type FilesRequest, type GitFile, type History, type HistoryRequest, type Overview, type OverviewRead } from './shared';
 
 export type RunGit = (cwd: string, args: string[], unset?: string[]) => Promise<{ stdout: Buffer; stderr: string; code: number }>;
 type Git = (args: string[]) => Promise<Buffer>;
@@ -22,12 +22,12 @@ const revision = (value: string) => {
 const log = async (git: Git, head: string, skip = 0): Promise<History> => {
   if (!head) return { commits: [], hasMore: false };
   if (!Number.isSafeInteger(skip) || skip < 0) throw new Error('Invalid history offset');
-  const fields = (await git(['log', '-z', `--format=${logFormat}`, '--decorate=full', '-n', '51', `--skip=${skip}`, revision(head), '--'])).toString().split('\0');
+  const fields = (await git(['log', '-z', `--format=${logFormat}`, '--decorate=full', '-n', String(historyPageSize + 1), `--skip=${skip}`, revision(head), '--'])).toString().split('\0');
   const commits: Commit[] = [];
   for (let i = 0; i + 4 < fields.length; i += 5) {
     commits.push({ sha: fields[i], author: fields[i + 1], time: Number(fields[i + 2]), refs: fields[i + 3].split(', ').filter(Boolean), subject: fields[i + 4] });
   }
-  return { commits: commits.slice(0, 50), hasMore: commits.length > 50 };
+  return { commits: commits.slice(0, historyPageSize), hasMore: commits.length > historyPageSize };
 };
 
 export async function readOverview(cwd: string, run: RunGit): Promise<OverviewRead> {
@@ -58,8 +58,8 @@ export async function readOverview(cwd: string, run: RunGit): Promise<OverviewRe
       if (parts[1][1] !== '.') result.changes.push({ path, status: parts[1][1], stage: 'unstaged' });
     }
   }
-  result.truncated = result.changes.length > 1000;
-  result.changes = result.changes.slice(0, 1000);
+  result.truncated = result.changes.length > changeLimit;
+  result.changes = result.changes.slice(0, changeLimit);
   Object.assign(result, await log(git, result.head));
   return result;
 }
@@ -108,7 +108,7 @@ export async function readPatch(connection: MachineConnection, root: string, com
   throw new Error(problem || `git ${args[0]} failed (${result.code})`);
 }
 
-export async function watchPatch(connection: MachineConnection, root: string, comparison: Comparison, run: RunGit, signal: AbortSignal, changed: (error?: string) => Promise<void>) {
+export async function watchPatch(connection: MachineConnection, root: string, comparison: Comparison, run: RunGit, signal: AbortSignal, onChange: (error?: string) => Promise<void>) {
   const source = comparison.source;
   const base = posix.resolve(root);
   const path = posix.join(base, patchPath(comparison));
@@ -162,7 +162,7 @@ export async function watchPatch(connection: MachineConnection, root: string, co
   let generation = connection.state.generation;
   const off = connection.onState(state => {
     if (signal.aborted) return;
-    if (state.status !== 'connected') { void changed(); return; }
+    if (state.status !== 'connected') { void onChange(); return; }
     if (state.generation === generation) return;
     generation = state.generation;
     // Re-registration alone cannot report changes that happened while the agent was disconnected.
@@ -200,9 +200,9 @@ export async function watchPatch(connection: MachineConnection, root: string, co
             if (signal.aborted) return;
             try {
               const stop = await connection.fs.watch(directory, { recursive }, event => {
-                const changed = [...event.created, ...event.modified, ...event.removed].filter(path =>
-                  names.has(path) || (recursive && path.startsWith(directory + '/')));
-                if (changed.length && !signal.aborted) void reconcile(changed);
+                const affected = [...event.created, ...event.modified, ...event.removed].filter(entry =>
+                  names.has(entry) || (recursive && entry.startsWith(directory + '/')));
+                if (affected.length && !signal.aborted) void reconcile(affected);
               });
               if (signal.aborted) stop();
               else watching.set(directory, { recursive, stop });
@@ -251,7 +251,7 @@ export async function watchPatch(connection: MachineConnection, root: string, co
         } catch (error) { metadataError = String((error as Error).message ?? error); }
       }
       if (metadataError) problems.push(metadataError);
-      if (!signal.aborted) await changed(problems.join('\n'));
+      if (!signal.aborted) await onChange(problems.join('\n'));
     });
     return queued;
   }

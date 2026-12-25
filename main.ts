@@ -28,18 +28,31 @@ export const config = {
 export function activate(context: MainContext) {
   const pending = new Set<AbortController>();
   const watches = new Map<string, AbortController>();
-  const withConnection = async <T>(machine: WorkspaceActive['machine'], body: (connection: MachineConnection) => Promise<T>): Promise<T> => {
-    const controller = new AbortController();
-    pending.add(controller);
+  const closeWatch = (id: string, controller = watches.get(id)) => {
+    if (!controller) return;
+    if (watches.get(id) === controller) watches.delete(id);
+    controller.abort();
+  };
+  const connectFor = async (machine: WorkspaceActive['machine'], controller: AbortController) => {
     let connection: MachineConnection | undefined;
     const release = () => { connection?.disconnect(); connection = undefined; };
     try {
       connection = await context.connect(machine, controller.signal);
       controller.signal.throwIfAborted();
       controller.signal.addEventListener('abort', release, { once: true });
-      return await body(connection);
-    } finally {
+      return { connection, release };
+    } catch (error) {
       release();
+      throw error;
+    }
+  };
+  const withConnection = async <T>(machine: WorkspaceActive['machine'], body: (connection: MachineConnection) => Promise<T>): Promise<T> => {
+    const controller = new AbortController();
+    pending.add(controller);
+    try {
+      const { connection, release } = await connectFor(machine, controller);
+      try { return await body(connection); } finally { release(); }
+    } finally {
       pending.delete(controller);
     }
   };
@@ -63,13 +76,12 @@ export function activate(context: MainContext) {
     context.ui.handle('open-diff', async ({ id, machine, root, comparison }: DiffRequest) => {
       const controller = new AbortController();
       const { signal } = controller;
+      closeWatch(id);
       watches.set(id, controller);
-      const close = () => { watches.delete(id); controller.abort(); };
+      const close = () => closeWatch(id, controller);
       try {
         // Core shares an in-flight connection across callers, so a closed preview releases its own reference once ready.
-        const connection = await context.connect(machine);
-        if (signal.aborted) { connection.disconnect(); return; }
-        signal.addEventListener('abort', () => connection.disconnect(), { once: true });
+        const { connection } = await connectFor(machine, controller);
         // A fresh command lease cannot inherit a failed environment expansion from before reconnection.
         const run: RunGit = (cwd, args, unset) => withConnection(machine, commands => {
           signal.throwIfAborted();
@@ -102,10 +114,7 @@ export function activate(context: MainContext) {
         throw error;
       }
     }),
-    context.ui.handle('close-diff', (id: string) => {
-      watches.get(id)?.abort();
-      watches.delete(id);
-    }),
+    context.ui.handle('close-diff', (id: string) => closeWatch(id)),
   ];
   return () => {
     for (const remove of handlers) remove();

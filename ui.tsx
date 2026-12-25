@@ -7,7 +7,7 @@ import { Vim, vim } from '@replit/codemirror-vim';
 import type { FileClick, WorkspaceActive } from '@lengmoxxl/sdk';
 import type { TabRecord, UiContext } from '@lengmoxxl/sdk/channel';
 import { bindKeys, pressIn } from '@lengmoxxl/sdk/keys';
-import type { Commit, Comparison, DiffUpdate, Font, GitFile, Settings, Stage } from './shared';
+import { changeLimit, type Commit, type Comparison, type DiffUpdate, type Font, type GitFile, type Settings, type Stage } from './shared';
 import { useRepository, type RepositoryProps } from './repository';
 import './style.css';
 
@@ -66,9 +66,11 @@ const comparisonUri = (root: string, comparison: Comparison, deleted: boolean): 
   return `git://${path}@${pair}${old}`;
 };
 
+const pathLabel = (file: { path: string; oldPath?: string }) => file.oldPath ? `${file.oldPath} → ${file.path}` : file.path;
+
 function FileRow({ file, row, cursor, select }: { file: GitFile; row: string; cursor: string; select: () => void }) {
   const cut = file.path.lastIndexOf('/');
-  return <button className="git-file" data-row={row} data-path={file.path} data-cursor={mark(cursor, row)} title={file.oldPath ? `${file.oldPath} → ${file.path}` : file.path} onClick={select}>
+  return <button className="git-file" data-row={row} data-path={file.path} data-cursor={mark(cursor, row)} title={pathLabel(file)} onClick={select}>
     <span className={`git-status git-status-${file.status}`}>{file.status}</span>
     <span className="git-path">{cut < 0 ? file.path : <>
       <span className="git-dir">{file.path.slice(0, cut + 1)}</span><span>{file.path.slice(cut + 1)}</span>
@@ -289,7 +291,7 @@ function DiffPreview({ context, machine, root, comparison }: { context: UiContex
   }, [context, machine, root, comparison]);
   return <div className="git-diff">
     <div className="git-diff-head">
-      <span className="git-diff-path" title={comparison.oldPath ? comparison.oldPath + ' → ' + comparison.path : comparison.path}>{comparison.path}</span>
+      <span className="git-diff-path" title={pathLabel(comparison)}>{comparison.path}</span>
       <button className="git-icon" aria-label="打开对比" title="打开对比" disabled={!hasCurrentPatch(notice)} onClick={() => openTarget.current?.('diff')}>
         <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 2.5h6l3 3v8h-9zM9.5 2.5v3h3M5.5 7.5h4m-2-2v4m-2 2h4"/></svg>
       </button>
@@ -311,14 +313,14 @@ function Repository(props: RepositoryProps) {
   const [railPeek, setRailPeek] = useState(false);
   // The row the rail's keys hold, named by the row's own key, so a read that redraws the list leaves it on that row.
   const [cursor, setCursor] = useState('');
-  // The preview selection is independent of the row holding keyboard focus.
-  const [opened, setOpened] = useState<string | null>(null);
+  // The commit whose files are expanded is independent of the row holding keyboard focus.
+  const [expanded, setExpanded] = useState<string | null>(null);
   const [comparison, setComparison] = useState<Comparison | null>(null);
-  const onRootChange = useCallback((first: string | null) => {
-    setOpened(first);
+  const resetView = useCallback((firstCommit: string | null) => {
+    setExpanded(firstCommit);
     setComparison(null);
   }, []);
-  const { overview, loading, error, refresh, loadOlder } = useRepository(props, onRootChange);
+  const { overview, loading, error, refresh, loadOlder } = useRepository(props, resetView);
   const body = useRef<HTMLDivElement>(null);
   const lastPane = useRef<'history' | 'patch'>('history');
   const drag = useRef<{ origin: number; width: number }>(undefined);
@@ -445,13 +447,13 @@ function Repository(props: RepositoryProps) {
       ignore: (event) => pressIn(event, '.git-divider, .git-diff') || (event.key === 'Enter' && pressIn(event, '.git-toolbar button')),
     });
     return () => { panel.removeEventListener('wangcai:shown', regain); panel.removeEventListener('focusin', notePane); unbind(); };
-  });
+  }, [overview?.root, railShown]);
   return <section className="git-page" aria-label="Git history">
     <header className="git-toolbar">
       <span className="git-branch" title={overview?.upstream}>{overview?.branch}
         {overview?.ahead ? <b> ↑{overview.ahead}</b> : null}{overview?.behind ? <i> ↓{overview.behind}</i> : null}</span>
       <span className="git-spacer" />
-      <button className="git-icon" aria-label="长行折行" title="长行折行" aria-pressed={wrap} onClick={() => writeLayout({ wrap: !readLayout().wrap })}>
+      <button className="git-icon" aria-label="长行折行" title="长行折行" aria-pressed={wrap} onClick={() => writeLayout({ wrap: !wrap })}>
         <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3.5h11M2.5 6.5h8a3 3 0 0 1 0 6h-3m2-2-2 2 2 2M2.5 9.5h2"/></svg>
       </button>
       <button className="git-icon" aria-label="切换 Git 列表" aria-pressed={railShown} onClick={() => { setRailPeek(false); writeLayout({ railShown: !railShown }); }}>
@@ -480,11 +482,11 @@ function Repository(props: RepositoryProps) {
                 {files.map(file => <FileRow key={file.path} file={file} row={rowKey.change(stage, file.path)} cursor={cursor} select={() => show({ ...file, source: stage })} />)}
               </details>;
             })}
-            {overview.truncated && <div className="git-note">仅显示前 1000 项改动</div>}
+            {overview.truncated && <div className="git-note">仅显示前 {changeLimit} 项改动</div>}
             <div className="git-gap" />
             <div className="git-history">
               {overview.commits.map(commit => <CommitRow key={`${overview.root}:${commit.sha}`} commit={commit} context={context} terminal={terminal} root={overview.root}
-                cursor={cursor} selected={opened === commit.sha} toggle={() => setOpened(opened === commit.sha ? null : commit.sha)} select={show} />)}
+                cursor={cursor} selected={expanded === commit.sha} toggle={() => setExpanded(expanded === commit.sha ? null : commit.sha)} select={show} />)}
               {!overview.commits.length && <div className="git-note">暂无提交</div>}
             </div>
           </nav>
@@ -528,7 +530,7 @@ function GitView({ context, activation, workspaceId, autoRefresh }: { context: U
 export function open(context: UiContext, record?: TabRecord) {
   const workspaceId = record?.workspaceId ?? activeWorkspaceId;
   const profile: Settings = context.host.config;
-  context.host.tabs({ id: 'history', title: 'Git', workspaceId, mount(container: HTMLElement) {
+  context.host.tabs({ id: 'history', title, workspaceId, mount(container: HTMLElement) {
     container.style.fontFamily = font.family;
     const root = createRoot(container);
     let activation = 0;

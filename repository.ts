@@ -10,7 +10,7 @@ export interface RepositoryProps {
   autoRefresh: boolean;
 }
 
-export function useRepository({ context, terminal, activation, autoRefresh }: RepositoryProps, onRootChange: (first: string | null) => void) {
+export function useRepository({ context, terminal, activation, autoRefresh }: RepositoryProps, resetView: (firstCommit: string | null) => void) {
   // null means a successful read outside a repository. A rejected request keeps the existing view for retry.
   const [overview, setOverview] = useState<Overview | null>();
   const [error, setError] = useState('');
@@ -18,17 +18,18 @@ export function useRepository({ context, terminal, activation, autoRefresh }: Re
   const [revision, refresh] = useReducer((n: number) => n + 1, 0);
   const root = useRef('');
   const paging = useRef<Promise<History>>(undefined);
+  const reported = useRef('');
+  const fail = (message: string) => {
+    setError(message);
+    if (reported.current !== message) context.notify.error(message);
+    reported.current = message;
+  };
 
   useEffect(() => {
     let active = true;
     let reading = false;
     let firstPage = '';
-    let reported = '';
-    const fail = (message: string) => {
-      setError(message);
-      if (reported !== message) context.notify.error(message);
-      reported = message;
-    };
+    reported.current = '';
     const read = async () => {
       if (reading) return;
       reading = true;
@@ -43,7 +44,7 @@ export function useRepository({ context, terminal, activation, autoRefresh }: Re
           return;
         }
         setError('');
-        reported = '';
+        reported.current = '';
         // Compare only the first page. An unchanged poll must leave any older pages the reader loaded in place.
         const text = JSON.stringify(value);
         if (text === firstPage) return;
@@ -53,7 +54,7 @@ export function useRepository({ context, terminal, activation, autoRefresh }: Re
           setOverview(null);
           return;
         }
-        if (root.current !== value.root) onRootChange(value.commits[0]?.sha ?? null);
+        if (root.current !== value.root) resetView(value.commits[0]?.sha ?? null);
         root.current = value.root;
         setOverview(value);
       } catch (problem) {
@@ -72,7 +73,7 @@ export function useRepository({ context, terminal, activation, autoRefresh }: Re
       clearInterval(timer);
       paging.current = undefined;
     };
-  }, [context, terminal, activation, autoRefresh, revision, onRootChange]);
+  }, [context, terminal, activation, autoRefresh, revision, resetView]);
 
   const loadOlder = async () => {
     if (!overview?.hasMore || loading || paging.current) return;
@@ -86,9 +87,7 @@ export function useRepository({ context, terminal, activation, autoRefresh }: Re
       if (paging.current === page) setOverview({ ...overview, commits: [...overview.commits, ...commits], hasMore });
     } catch (problem) {
       if (paging.current !== page) return;
-      const message = (problem as Error).message;
-      setError(message);
-      context.notify.error(message);
+      fail((problem as Error).message);
     } finally {
       if (paging.current === page) paging.current = undefined;
     }
