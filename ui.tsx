@@ -320,7 +320,8 @@ function Repository(props: RepositoryProps) {
     setExpanded(firstCommit);
     setComparison(null);
   }, []);
-  const { overview, loading, error, refresh, loadOlder } = useRepository(props, resetView);
+  const page = useRef<HTMLElement>(null);
+  const { overview, loading, error, refresh, loadOlder } = useRepository(props, resetView, page);
   const body = useRef<HTMLDivElement>(null);
   const lastPane = useRef<'history' | 'patch'>('history');
   const drag = useRef<{ origin: number; width: number }>(undefined);
@@ -448,7 +449,7 @@ function Repository(props: RepositoryProps) {
     });
     return () => { panel.removeEventListener('wangcai:shown', regain); panel.removeEventListener('focusin', notePane); unbind(); };
   }, [overview?.root, railShown]);
-  return <section className="git-page" aria-label="Git history">
+  return <section ref={page} className="git-page" aria-label="Git history">
     <header className="git-toolbar">
       <span className="git-branch" title={overview?.upstream}>{overview?.branch}
         {overview?.ahead ? <b> ↑{overview.ahead}</b> : null}{overview?.behind ? <i> ↓{overview.behind}</i> : null}</span>

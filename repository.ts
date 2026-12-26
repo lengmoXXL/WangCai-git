@@ -1,4 +1,4 @@
-import { useEffect, useReducer, useRef, useState } from 'react';
+import { useEffect, useReducer, useRef, useState, type RefObject } from 'react';
 import type { WorkspaceActive } from '@lengmoxxl/sdk';
 import type { UiContext } from '@lengmoxxl/sdk/channel';
 import type { History, Overview, OverviewRead } from './shared';
@@ -10,7 +10,8 @@ export interface RepositoryProps {
   autoRefresh: boolean;
 }
 
-export function useRepository({ context, terminal, activation, autoRefresh }: RepositoryProps, resetView: (firstCommit: string | null) => void) {
+export function useRepository({ context, terminal, activation, autoRefresh }: RepositoryProps, resetView: (firstCommit: string | null) => void,
+  page: RefObject<HTMLElement | null>) {
   // null means a successful read outside a repository. A rejected request keeps the existing view for retry.
   const [overview, setOverview] = useState<Overview | null>();
   const [error, setError] = useState('');
@@ -28,8 +29,10 @@ export function useRepository({ context, terminal, activation, autoRefresh }: Re
   useEffect(() => {
     let active = true;
     let reading = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     let firstPage = '';
     reported.current = '';
+    const shown = () => Boolean(page.current?.checkVisibility());
     const read = async () => {
       if (reading) return;
       reading = true;
@@ -64,13 +67,22 @@ export function useRepository({ context, terminal, activation, autoRefresh }: Re
         if (active) setLoading(false);
       }
     };
-    setLoading(true);
-    setError('');
-    void read();
-    const timer = autoRefresh ? setInterval(read, 3000) : undefined;
+    const schedule = () => {
+      if (!active || !autoRefresh || !shown()) return;
+      timer = setTimeout(async () => {
+        if (!active || !shown()) return;
+        await read();
+        schedule();
+      }, 3000);
+    };
+    if (shown()) {
+      setLoading(true);
+      setError('');
+      void read().then(schedule);
+    }
     return () => {
       active = false;
-      clearInterval(timer);
+      clearTimeout(timer);
       paging.current = undefined;
     };
   }, [context, terminal, activation, autoRefresh, revision, resetView]);
