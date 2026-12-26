@@ -96,7 +96,11 @@ export function useRepository({ context, terminal, activation, autoRefresh }: Re
     try {
       const { commits, hasMore } = await page;
       // A poll or a manual refresh may have replaced the history while this page was in flight.
-      if (paging.current === page) setOverview({ ...overview, commits: [...overview.commits, ...commits], hasMore });
+      if (paging.current === page) {
+        setError('');
+        reported.current = '';
+        setOverview({ ...overview, commits: [...overview.commits, ...commits], hasMore });
+      }
     } catch (problem) {
       if (paging.current !== page) return;
       fail((problem as Error).message);

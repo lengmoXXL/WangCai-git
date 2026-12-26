@@ -41,9 +41,6 @@ const rowKey = {
   commitFile: (sha: string, path: string) => `commitfile:${sha}:${path}`,
 };
 
-// The mark a row draws while the keys hold it: an empty value the walk reads back off the page.
-const mark = (cursor: string, row: string) => cursor === row ? '' : undefined;
-
 // A repository root and a path inside it, as the machine's absolute path: '/' is the one root that adds nothing.
 const absolute = (root: string, path: string) => `${root === '/' ? '' : root}/${path}`;
 
@@ -66,11 +63,9 @@ const comparisonUri = (root: string, comparison: Comparison, deleted: boolean): 
   return `git://${path}@${pair}${old}`;
 };
 
-const pathLabel = (file: { path: string; oldPath?: string }) => file.oldPath ? `${file.oldPath} → ${file.path}` : file.path;
-
 function FileRow({ file, row, cursor, select }: { file: GitFile; row: string; cursor: string; select: () => void }) {
   const cut = file.path.lastIndexOf('/');
-  return <button className="git-file" data-row={row} data-path={file.path} data-cursor={mark(cursor, row)} title={pathLabel(file)} onClick={select}>
+  return <button className="git-file" data-row={row} data-path={file.path} data-cursor={cursor === row ? '' : undefined} title={file.oldPath ? `${file.oldPath} → ${file.path}` : file.path} onClick={select}>
     <span className={`git-status git-status-${file.status}`}>{file.status}</span>
     <span className="git-path">{cut < 0 ? file.path : <>
       <span className="git-dir">{file.path.slice(0, cut + 1)}</span><span>{file.path.slice(cut + 1)}</span>
@@ -103,7 +98,7 @@ function CommitRow({ commit, context, terminal, root, selected, cursor, toggle, 
   }, [tip]);
   return <>
     <div onMouseLeave={() => setTip(undefined)}>
-      <button className="git-commit-row" data-row={row} data-cursor={mark(cursor, row)} aria-expanded={selected} onClick={toggle} onMouseEnter={(event) => {
+      <button className="git-commit-row" data-row={row} data-cursor={cursor === row ? '' : undefined} aria-expanded={selected} onClick={toggle} onMouseEnter={(event) => {
         const rect = event.currentTarget.getBoundingClientRect();
         setTip({ top: rect.top, left: rect.right + 8 });
       }}>
@@ -291,7 +286,7 @@ function DiffPreview({ context, machine, root, comparison }: { context: UiContex
   }, [context, machine, root, comparison]);
   return <div className="git-diff">
     <div className="git-diff-head">
-      <span className="git-diff-path" title={pathLabel(comparison)}>{comparison.path}</span>
+      <span className="git-diff-path" title={comparison.oldPath ? `${comparison.oldPath} → ${comparison.path}` : comparison.path}>{comparison.path}</span>
       <button className="git-icon" aria-label="打开对比" title="打开对比" disabled={!hasCurrentPatch(notice)} onClick={() => openTarget.current?.('diff')}>
         <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 2.5h6l3 3v8h-9zM9.5 2.5v3h3M5.5 7.5h4m-2-2v4m-2 2h4"/></svg>
       </button>
@@ -326,28 +321,35 @@ function Repository(props: RepositoryProps) {
   const lastPane = useRef<'history' | 'patch'>('history');
   const drag = useRef<{ origin: number; width: number }>(undefined);
   const railMinimum = 180;
-  const railMaximum = Math.round((body.current?.clientWidth ?? 0) * 0.7);
+  const [railMaximum, setRailMaximum] = useState(0);
+  useLayoutEffect(() => {
+    const element = body.current;
+    if (!element) return;
+    const measure = () => setRailMaximum(Math.round(element.clientWidth * 0.7));
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [overview?.root]);
   const clampWidth = (requested: number) => Math.round(Math.max(railMinimum, Math.min(railMaximum, requested)));
   const endReached = (event: UIEvent<HTMLElement>) => {
     const rail = event.currentTarget;
     if (rail.scrollHeight - rail.scrollTop - rail.clientHeight <= 80) void loadOlder();
   };
-  const summaryOf = (details: Element) => details.querySelector<HTMLElement>('summary');
   // The rail's rows as the page draws them: a folded section keeps the summary that reopens it and loses the rows
   // under it, so one walk covers every row the keys can reach.
   const rows = () => [...(body.current?.querySelectorAll<HTMLElement>('.git-rail [data-row]') ?? [])]
     .filter((row) => {
       const closed = row.closest('details:not([open])');
-      return !closed || row === summaryOf(closed);
+      return !closed || row === closed.querySelector<HTMLElement>('summary');
     });
   // The row the keys hold takes the focus with the cursor, so a press that folds a section lands on something the keys read.
   const occupy = (row: HTMLElement) => { setCursor(row.dataset.row!); row.focus({ preventScroll: true }); row.scrollIntoView({ block: 'nearest' }); };
-  const isHeld = (row: HTMLElement) => row.hasAttribute('data-cursor');
-  const heldRow = () => rows().find(isHeld);
+  const heldRow = () => rows().find((row) => row.hasAttribute('data-cursor'));
   const step = (delta: number) => {
     const list = rows();
     if (!list.length) return;
-    const at = list.findIndex(isHeld);
+    const at = list.findIndex((row) => row.hasAttribute('data-cursor'));
     // A list the cursor is not in yet is entered at its top, whichever way the key walks.
     occupy(list[at < 0 ? 0 : Math.min(list.length - 1, Math.max(0, at + delta))]);
   };
@@ -387,7 +389,7 @@ function Repository(props: RepositoryProps) {
     // commit row its list names, and a commit row itself says it is open through aria-expanded.
     const details = row.closest('details');
     if (details) {
-      if (details.open) summaryOf(details)!.click();
+      if (details.open) details.querySelector<HTMLElement>('summary')!.click();
       return;
     }
     const list = row.closest<HTMLElement>('.git-commit-files');
@@ -479,7 +481,7 @@ function Repository(props: RepositoryProps) {
               const row = rowKey.stage(stage);
               return files.length > 0 && <details key={stage} data-stage={stage} open={!folded.includes(stage)}
                 onToggle={(event) => foldTo(event.currentTarget, !event.currentTarget.open)}>
-                <summary data-row={row} data-cursor={mark(cursor, row)}>{label} <small>{files.length}</small></summary>
+                <summary data-row={row} data-cursor={cursor === row ? '' : undefined}>{label} <small>{files.length}</small></summary>
                 {files.map(file => <FileRow key={file.path} file={file} row={rowKey.change(stage, file.path)} cursor={cursor} select={() => show({ ...file, source: stage })} />)}
               </details>;
             })}

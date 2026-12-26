@@ -83,7 +83,7 @@ export async function readFiles(request: FilesRequest, run: RunGit): Promise<Git
   return files;
 }
 
-const patchPath = ({ path }: Comparison) => {
+const patchPath = (path: string) => {
   if (!path || path === '.' || path === '..' || path.startsWith('../') || path.includes('\0') || posix.isAbsolute(path) || path !== posix.normalize(path)) throw new Error('Invalid repository path');
   return path;
 };
@@ -91,12 +91,14 @@ const patchPath = ({ path }: Comparison) => {
 // The change as the patch git itself prints: each source names the two sides git diff reads, so the preview is the
 // command's own output rather than a second diffing of the two texts.
 export async function readPatch(connection: MachineConnection, root: string, comparison: Comparison, run: RunGit): Promise<string> {
-  const path = patchPath(comparison);
-  const args = comparison.source === 'commit' ? ['show', '--first-parent', '--format=', revision(comparison.rev), '--', path]
-    : comparison.source === 'staged' ? ['diff', '--cached', '-M', '--', path]
-    : comparison.source === 'unstaged' ? ['diff', '-M', '--', path]
+  const path = patchPath(comparison.path);
+  const oldPath = comparison.oldPath === undefined ? undefined : patchPath(comparison.oldPath);
+  const paths = oldPath ? ['--', oldPath, path] : ['--', path];
+  const args = comparison.source === 'commit' ? ['show', '--first-parent', '--format=', '-M', revision(comparison.rev), ...paths]
+    : comparison.source === 'staged' ? ['diff', '--cached', '-M', ...paths]
+    : comparison.source === 'unstaged' ? ['diff', '-M', ...paths]
     : comparison.source === 'untracked' ? ['diff', '--no-index', '--', '/dev/null', path]
-    : ['diff', '--ours', '--', path];
+    : ['diff', '--ours', ...paths];
   const result = await run(root, args);
   if (result.code === 0) return result.stdout.toString();
   const problem = result.stderr.trim();
@@ -111,7 +113,8 @@ export async function readPatch(connection: MachineConnection, root: string, com
 export async function watchPatch(connection: MachineConnection, root: string, comparison: Comparison, run: RunGit, signal: AbortSignal, onChange: (error?: string) => Promise<void>) {
   const source = comparison.source;
   const base = posix.resolve(root);
-  const path = posix.join(base, patchPath(comparison));
+  const path = posix.join(base, patchPath(comparison.path));
+  const oldPath = comparison.oldPath === undefined ? undefined : posix.join(base, patchPath(comparison.oldPath));
   const withWorktreeIndex = source === 'unstaged' || source === 'conflicted';
   const gitMarker = posix.join(base, '.git');
   const moduleMarker = posix.join(path, '.git');
@@ -209,7 +212,10 @@ export async function watchPatch(connection: MachineConnection, root: string, co
             } catch (error) {
               if (signal.aborted) return;
               const info = await connection.fs.stat(directory).catch(() => undefined);
-              if (info?.isDirectory || info === undefined) problems.push(String((error as Error).message ?? error));
+              if (info?.isDirectory || info === undefined) {
+                const problem = String((error as Error).message ?? error);
+                if (!problems.includes(problem)) problems.push(problem);
+              }
             }
           };
           attempts.set(directory, { recursive, ready: install() });
@@ -222,6 +228,7 @@ export async function watchPatch(connection: MachineConnection, root: string, co
         indexes = [];
         // Watches on directory entries survive atomic saves and can rearm after a directory is recreated.
         if (source !== 'staged') observePath(path);
+        if (oldPath !== undefined && withWorktreeIndex) observePath(oldPath);
         if (source !== 'untracked') {
           observePath(gitMarker);
           // A Git directory moved during path discovery must invalidate that discovery.
@@ -250,7 +257,7 @@ export async function watchPatch(connection: MachineConnection, root: string, co
           }
         } catch (error) { metadataError = String((error as Error).message ?? error); }
       }
-      if (metadataError) problems.push(metadataError);
+      if (metadataError && !problems.includes(metadataError)) problems.push(metadataError);
       if (!signal.aborted) await onChange(problems.join('\n'));
     });
     return queued;
