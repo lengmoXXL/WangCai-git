@@ -24,7 +24,11 @@ const layoutKey = 'git-layout';
 const layoutListeners = new Set<() => void>();
 let layoutHeld: PageLayout | undefined;
 const readLayout = (): PageLayout => layoutHeld ??= (() => {
-  try { return { ...layoutDefaults, ...JSON.parse(localStorage.getItem(layoutKey) ?? '{}') }; } catch { return layoutDefaults; }
+  try { return { ...layoutDefaults, ...JSON.parse(localStorage.getItem(layoutKey) ?? '{}') }; }
+  catch {
+    // Stored layout is a convenience; unreadable or malformed values fall back to the defaults.
+    return layoutDefaults;
+  }
 })();
 const writeLayout = (patch: Partial<PageLayout>) => {
   layoutHeld = { ...readLayout(), ...patch };
@@ -45,9 +49,13 @@ const rowKey = {
 const absolute = (root: string, path: string) => `${root === '/' ? '' : root}/${path}`;
 
 // Handing a file to the editor is one protocol: the click that names it, then the view that reads it.
-const openInEditor = (context: UiContext, machine: WorkspaceActive['machine'], path: string, line?: number) => {
-  void context.window.publish('onclick', { type: 'file', machine, path, line } satisfies FileClick);
-  void context.window.publish('core:show-view', { plugin: 'editor' });
+const openInEditor = async (context: UiContext, machine: WorkspaceActive['machine'], path: string, line?: number) => {
+  try {
+    await context.window.publish('onclick', { type: 'file', machine, path, line } satisfies FileClick);
+    await context.window.publish('core:show-view', { plugin: 'editor' });
+  } catch (error) {
+    context.notify.error(String((error as Error).message ?? error));
+  }
 };
 
 // The comparison as the resource the editor reads: git://<path>@<base>~<head>, the two sides named by revision or by
@@ -85,7 +93,12 @@ function CommitRow({ commit, context, terminal, root, selected, cursor, toggle, 
     let alive = true;
     setError('');
     void context.ui.request<GitFile[]>('files', { terminal, root, rev: commit.sha }).then(value => { if (alive) setFiles(value); })
-      .catch((error: Error) => { if (alive) { setError(error.message); context.notify.error(error.message); } });
+      .catch((error: unknown) => {
+        if (!alive) return;
+        const message = String((error as Error).message ?? error);
+        setError(message);
+        context.notify.error(message);
+      });
     return () => { alive = false; };
   }, [selected, context, terminal, root, commit.sha, files]);
   const [tip, setTip] = useState<{ top: number; left: number }>();
@@ -248,8 +261,8 @@ function DiffPreview({ context, machine, root, comparison }: { context: UiContex
       const { jumpLines, deleted } = view.state.field(patchIndex);
       const patchAvailable = hasCurrentPatch(current);
       const line = patchAvailable ? jumpLines[doc.lineAt(selection.main.head).number] : undefined;
-      if (target === 'file') openInEditor(context, machine, file, comparison.source === 'staged' ? undefined : line);
-      else if (patchAvailable) openInEditor(context, machine, comparisonUri(root, comparison, deleted), line);
+      if (target === 'file') void openInEditor(context, machine, file, comparison.source === 'staged' ? undefined : line);
+      else if (patchAvailable) void openInEditor(context, machine, comparisonUri(root, comparison, deleted), line);
     };
     patchActions.set(view, open);
     openTarget.current = open;
@@ -270,8 +283,11 @@ function DiffPreview({ context, machine, root, comparison }: { context: UiContex
         report({ error: update.error ?? current.error, watchError: update.watchError });
       }
     });
-    void context.ui.request('open-diff', { id, machine, root, comparison }).catch(problem => {
-      if (alive) { report({ error: problem.message }); context.notify.error(problem.message); }
+    void context.ui.request('open-diff', { id, machine, root, comparison }).catch((problem: unknown) => {
+      if (!alive) return;
+      const message = String((problem as Error).message ?? problem);
+      report({ error: message });
+      context.notify.error(message);
     });
     return () => {
       alive = false;
@@ -281,7 +297,10 @@ function DiffPreview({ context, machine, root, comparison }: { context: UiContex
       openTarget.current = undefined;
       patchActions.delete(view);
       view.destroy();
-      void context.ui.request('close-diff', id).catch(() => undefined);
+      void context.ui.request('close-diff', id).catch((error: unknown) => {
+        // The preview is gone either way; a watch left in main is reported so it can be diagnosed.
+        context.log.warn(`Close diff ${id}: ${String((error as Error).message ?? error)}`);
+      });
     };
   }, [context, machine, root, comparison]);
   return <div className="git-diff">
@@ -374,7 +393,7 @@ function Repository(props: RepositoryProps) {
     const path = heldRow()?.dataset.path;
     if (!path || !overview) return;
     setRailPeek(false);
-    openInEditor(context, terminal.machine, absolute(overview.root, path));
+    void openInEditor(context, terminal.machine, absolute(overview.root, path));
   };
   const into = () => {
     const row = heldRow();
@@ -389,7 +408,11 @@ function Repository(props: RepositoryProps) {
     // commit row its list names, and a commit row itself says it is open through aria-expanded.
     const details = row.closest('details');
     if (details) {
-      if (details.open) details.querySelector<HTMLElement>('summary')!.click();
+      if (details.open) {
+        const summary = details.querySelector<HTMLElement>('summary')!;
+        summary.click();
+        occupy(summary);
+      }
       return;
     }
     const list = row.closest<HTMLElement>('.git-commit-files');
@@ -520,7 +543,8 @@ function GitView({ context, activation, workspaceId, autoRefresh }: { context: U
         return value;
       });
     });
-    void context.global.publish('workspace:query', null);
+    void context.global.publish('workspace:query', null)
+      .catch((error: unknown) => context.notify.error(String((error as Error).message ?? error)));
     return off;
   }, [context, activation, workspaceId]);
   if (!terminal) return <div className="git-note">请选择一个已连接的终端</div>;
@@ -545,6 +569,7 @@ export async function mount(_container: HTMLElement, context: UiContext) {
   const profile: Settings = context.host.config;
   font = profile.font;
   const offActive = context.global.subscribe<WorkspaceActive | null>('workspace:active', (value) => { activeWorkspaceId = value?.workspaceId; });
-  void context.global.publish('workspace:query', null);
+  void context.global.publish('workspace:query', null)
+    .catch((error: unknown) => context.notify.error(String((error as Error).message ?? error)));
   return () => { offActive(); };
 }

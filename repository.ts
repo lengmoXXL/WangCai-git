@@ -61,7 +61,7 @@ export function useRepository({ context, terminal, activation, autoRefresh }: Re
         root.current = value.root;
         setOverview(value);
       } catch (problem) {
-        if (active) fail((problem as Error).message);
+        if (active) fail(String((problem as Error).message ?? problem));
       } finally {
         reading = false;
         if (active) setLoading(false);
@@ -103,7 +103,7 @@ export function useRepository({ context, terminal, activation, autoRefresh }: Re
       }
     } catch (problem) {
       if (paging.current !== page) return;
-      fail((problem as Error).message);
+      fail(String((problem as Error).message ?? problem));
     } finally {
       if (paging.current === page) paging.current = undefined;
     }

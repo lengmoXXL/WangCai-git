@@ -105,6 +105,7 @@ export async function readPatch(connection: MachineConnection, root: string, com
   if (comparison.source === 'untracked' && result.code === 1) {
     // Git uses the same exit code for differences and for a path it cannot access.
     if (result.stdout.length || !problem) return result.stdout.toString();
+    // A failed stat does not prove the file is gone; fall through to Git's own error.
     if (await connection.fs.stat(posix.join(root, path)).catch(() => undefined) === null) return '';
   }
   throw new Error(problem || `git ${args[0]} failed (${result.code})`);
@@ -124,14 +125,13 @@ export async function watchPatch(connection: MachineConnection, root: string, co
     directories.set(path, directory);
     return directory;
   };
-  const observe = (path: string) => {
-    const parent = posix.dirname(path);
-    directoryOf(parent).names.add(path);
-    return parent;
-  };
   const observePath = (path: string) => {
     const boundary = posix.dirname(base);
-    for (let entry = path; entry !== boundary && entry !== '/'; ) entry = observe(entry);
+    for (let entry = path; entry !== boundary && entry !== '/'; ) {
+      const parent = posix.dirname(entry);
+      directoryOf(parent).names.add(entry);
+      entry = parent;
+    }
   };
   const gitInputs = async (cwd: string, withHead: boolean, arm: () => Promise<void>, runInRepository = run) => {
     const git = gitOf(cwd, runInRepository);
@@ -165,11 +165,18 @@ export async function watchPatch(connection: MachineConnection, root: string, co
   let generation = connection.state.generation;
   const off = connection.onState(state => {
     if (signal.aborted) return;
-    if (state.status !== 'connected') { void onChange(); return; }
+    if (state.status !== 'connected') {
+      void onChange().catch(() => {
+        // The renderer may already be closed; the reconnect pass reports the state again.
+      });
+      return;
+    }
     if (state.generation === generation) return;
     generation = state.generation;
     // Re-registration alone cannot report changes that happened while the agent was disconnected.
-    void reconcile();
+    void reconcile().catch(() => {
+      // reconcile reports its own failures through onChange.
+    });
   });
   signal.addEventListener('abort', () => {
     off();
@@ -205,12 +212,17 @@ export async function watchPatch(connection: MachineConnection, root: string, co
               const stop = await connection.fs.watch(directory, { recursive }, event => {
                 const affected = [...event.created, ...event.modified, ...event.removed].filter(entry =>
                   names.has(entry) || (recursive && entry.startsWith(directory + '/')));
-                if (affected.length && !signal.aborted) void reconcile(affected);
+                if (affected.length && !signal.aborted) {
+                  void reconcile(affected).catch(() => {
+                    // reconcile reports its own failures through onChange.
+                  });
+                }
               });
               if (signal.aborted) stop();
               else watching.set(directory, { recursive, stop });
             } catch (error) {
               if (signal.aborted) return;
+              // A failed stat cannot prove the directory is gone, so keep the original watch error.
               const info = await connection.fs.stat(directory).catch(() => undefined);
               if (info?.isDirectory || info === undefined) {
                 const problem = String((error as Error).message ?? error);
@@ -259,6 +271,13 @@ export async function watchPatch(connection: MachineConnection, root: string, co
       }
       if (metadataError && !problems.includes(metadataError)) problems.push(metadataError);
       if (!signal.aborted) await onChange(problems.join('\n'));
+    }).catch((error: unknown) => {
+      // A failed pass must not leave the serialized queue rejected and stop later watch updates.
+      if (signal.aborted) return;
+      metadataError = String((error as Error).message ?? error);
+      return onChange(metadataError).catch(() => {
+        // The renderer may already be closed; the next pass reports the problem again.
+      });
     });
     return queued;
   }
