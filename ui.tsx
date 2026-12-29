@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { CSSProperties, UIEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Compartment, EditorSelection, EditorState, StateField, type Text } from '@codemirror/state';
@@ -71,7 +71,7 @@ const comparisonUri = (root: string, comparison: Comparison, deleted: boolean): 
   return `git://${path}@${pair}${old}`;
 };
 
-function FileRow({ file, row, cursor, select }: { file: GitFile; row: string; cursor: string; select: () => void }) {
+const FileRow = memo(function FileRow({ file, row, cursor, select }: { file: GitFile; row: string; cursor: string; select: () => void }) {
   const cut = file.path.lastIndexOf('/');
   return <button className="git-file" data-row={row} data-path={file.path} data-cursor={cursor === row ? '' : undefined} title={file.oldPath ? `${file.oldPath} → ${file.path}` : file.path} onClick={select}>
     <span className={`git-status git-status-${file.status}`}>{file.status}</span>
@@ -79,9 +79,10 @@ function FileRow({ file, row, cursor, select }: { file: GitFile; row: string; cu
       <span className="git-dir">{file.path.slice(0, cut + 1)}</span><span>{file.path.slice(cut + 1)}</span>
     </>}</span>
   </button>;
-}
+}, (before, after) => before.file === after.file && before.row === after.row &&
+  (before.cursor === before.row) === (after.cursor === after.row));
 
-function CommitRow({ commit, context, terminal, root, selected, cursor, toggle, select }: {
+const CommitRow = memo(function CommitRow({ commit, context, terminal, root, selected, cursor, toggle, select }: {
   commit: Commit; context: UiContext; terminal: WorkspaceActive; root: string; selected: boolean; cursor: string;
   toggle: () => void; select: (comparison: Comparison) => void;
 }) {
@@ -131,7 +132,17 @@ function CommitRow({ commit, context, terminal, root, selected, cursor, toggle, 
         : <div className="git-note">没有文件改动</div>}
     </div>}
   </>;
-}
+}, (before, after) => {
+  if (before.commit !== after.commit || before.context !== after.context || before.terminal !== after.terminal ||
+    before.root !== after.root || before.selected !== after.selected) return false;
+  const ownBefore = before.cursor === rowKey.commit(before.commit.sha);
+  const ownAfter = after.cursor === rowKey.commit(after.commit.sha);
+  if (ownBefore !== ownAfter) return false;
+  const childPrefix = rowKey.commitFile(before.commit.sha, '');
+  const childBefore = before.cursor.startsWith(childPrefix);
+  const childAfter = after.cursor.startsWith(childPrefix);
+  return childBefore === childAfter && (!childBefore || before.cursor === after.cursor);
+});
 
 const patchMarks = {
   add: Decoration.line({ class: 'git-diff-line add' }),
@@ -227,7 +238,7 @@ function updatePatch(view: EditorView, patch: string) {
 type PatchNotice = { empty?: boolean; error?: string; watchError?: string };
 const hasCurrentPatch = ({ empty, error }: PatchNotice) => empty !== undefined && !error;
 
-function DiffPreview({ context, machine, root, comparison }: { context: UiContext; machine: WorkspaceActive['machine']; root: string; comparison: Comparison }) {
+const DiffPreview = memo(function DiffPreview({ context, machine, root, comparison }: { context: UiContext; machine: WorkspaceActive['machine']; root: string; comparison: Comparison }) {
   const [notice, setNotice] = useState<PatchNotice>({});
   const { empty, error, watchError } = notice;
   const element = useRef<HTMLDivElement>(null);
@@ -253,7 +264,9 @@ function DiffPreview({ context, machine, root, comparison }: { context: UiContex
     let current: PatchNotice = {};
     setNotice(current);
     const report = (change: PatchNotice) => {
-      current = { ...current, ...change };
+      const next = { ...current, ...change };
+      if (next.empty === current.empty && next.error === current.error && next.watchError === current.watchError) return;
+      current = next;
       setNotice(current);
     };
     const open = (target: PatchTarget) => {
@@ -318,7 +331,7 @@ function DiffPreview({ context, machine, root, comparison }: { context: UiContex
       : empty ? <div className="git-note">无改动</div> : null}
     <div className="git-patch-buffer" ref={element} />
   </div>;
-}
+});
 
 function Repository(props: RepositoryProps) {
   const { context, terminal } = props;
@@ -380,14 +393,16 @@ function Repository(props: RepositoryProps) {
     const stage = details.dataset.stage as Stage;
     writeLayout({ folded: closed ? (folded.includes(stage) ? folded : [...folded, stage]) : folded.filter((one) => one !== stage) });
   };
-  const focusPatch = () => body.current?.querySelector<HTMLElement>('.git-diff .cm-content')?.focus({ preventScroll: true });
-  const show = (next: Comparison) => {
+  const railShownRef = useRef(railShown);
+  railShownRef.current = railShown;
+  const focusPatch = useCallback(() => body.current?.querySelector<HTMLElement>('.git-diff .cm-content')?.focus({ preventScroll: true }), []);
+  const show = useCallback((next: Comparison) => {
     setRailPeek(false);
     setComparison(current => current && current.path === next.path && current.oldPath === next.oldPath &&
       (current.source === 'commit' ? next.source === 'commit' && current.rev === next.rev : current.source === next.source)
       ? current : next);
-    if (!railShown) requestAnimationFrame(focusPatch);
-  };
+    if (!railShownRef.current) requestAnimationFrame(focusPatch);
+  }, [focusPatch]);
   // leader gf opens the held file as a normal editable view rather than a comparison: the worktree file itself.
   const openHeldFile = () => {
     const path = heldRow()?.dataset.path;
@@ -512,7 +527,7 @@ function Repository(props: RepositoryProps) {
             <div className="git-gap" />
             <div className="git-history">
               {overview.commits.map(commit => <CommitRow key={`${overview.root}:${commit.sha}`} commit={commit} context={context} terminal={terminal} root={overview.root}
-                cursor={cursor} selected={expanded === commit.sha} toggle={() => setExpanded(expanded === commit.sha ? null : commit.sha)} select={show} />)}
+                cursor={cursor} selected={expanded === commit.sha} toggle={() => setExpanded(current => current === commit.sha ? null : commit.sha)} select={show} />)}
               {!overview.commits.length && <div className="git-note">暂无提交</div>}
             </div>
           </nav>
