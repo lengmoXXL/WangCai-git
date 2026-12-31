@@ -107,8 +107,12 @@ const CommitRow = memo(function CommitRow({ commit, context, terminal, root, sel
   useLayoutEffect(() => {
     const node = tipElement.current;
     if (!tip || !node) return;
-    node.style.left = `${Math.max(8, Math.min(tip.left, window.innerWidth - node.offsetWidth - 8))}px`;
-    node.style.top = `${Math.max(8, Math.min(tip.top, window.innerHeight - node.offsetHeight - 8))}px`;
+    const gap = 8;
+    // Keep the tip to the right of the history rail: narrow it to the remaining width instead of sliding it left over the list.
+    const left = Math.max(gap, Math.min(tip.left, window.innerWidth - gap));
+    node.style.left = `${left}px`;
+    node.style.maxWidth = `${Math.max(0, window.innerWidth - left - gap)}px`;
+    node.style.top = `${Math.max(gap, Math.min(tip.top, window.innerHeight - node.offsetHeight - gap))}px`;
   }, [tip]);
   return <>
     <div onMouseLeave={() => setTip(undefined)}>
