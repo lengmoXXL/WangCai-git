@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
-import type { CSSProperties, UIEvent } from 'react';
+import type { CSSProperties, MouseEvent, UIEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Compartment, EditorSelection, EditorState, StateField, type Text } from '@codemirror/state';
 import { Decoration, drawSelection, EditorView } from '@codemirror/view';
@@ -71,9 +71,11 @@ const comparisonUri = (root: string, comparison: Comparison, deleted: boolean): 
   return `git://${path}@${pair}${old}`;
 };
 
-const FileRow = memo(function FileRow({ file, row, cursor, select }: { file: GitFile; row: string; cursor: string; select: () => void }) {
+const FileRow = memo(function FileRow({ file, row, cursor, select, menu }: {
+  file: GitFile; row: string; cursor: string; select: () => void; menu: (event: MouseEvent<HTMLElement>) => void;
+}) {
   const cut = file.path.lastIndexOf('/');
-  return <button className="git-file" data-row={row} data-path={file.path} data-cursor={cursor === row ? '' : undefined} title={file.oldPath ? `${file.oldPath} → ${file.path}` : file.path} onClick={select}>
+  return <button className="git-file" data-row={row} data-path={file.path} data-cursor={cursor === row ? '' : undefined} title={file.oldPath ? `${file.oldPath} → ${file.path}` : file.path} onClick={select} onContextMenu={menu}>
     <span className={`git-status git-status-${file.status}`}>{file.status}</span>
     <span className="git-path">{cut < 0 ? file.path : <>
       <span className="git-dir">{file.path.slice(0, cut + 1)}</span><span>{file.path.slice(cut + 1)}</span>
@@ -82,9 +84,9 @@ const FileRow = memo(function FileRow({ file, row, cursor, select }: { file: Git
 }, (before, after) => before.file === after.file && before.row === after.row &&
   (before.cursor === before.row) === (after.cursor === after.row));
 
-const CommitRow = memo(function CommitRow({ commit, context, terminal, root, selected, cursor, toggle, select }: {
+const CommitRow = memo(function CommitRow({ commit, context, terminal, root, selected, cursor, toggle, select, menu }: {
   commit: Commit; context: UiContext; terminal: WorkspaceActive; root: string; selected: boolean; cursor: string;
-  toggle: () => void; select: (comparison: Comparison) => void;
+  toggle: () => void; select: (comparison: Comparison) => void; menu: (event: MouseEvent<HTMLElement>, comparison: Comparison) => void;
 }) {
   const row = rowKey.commit(commit.sha);
   const [files, setFiles] = useState<GitFile[]>();
@@ -132,7 +134,9 @@ const CommitRow = memo(function CommitRow({ commit, context, terminal, root, sel
     </div>
     {selected && <div className="git-commit-files" data-commit={row}>
       {!files ? <div className="git-note">{error ? '读取失败，重新展开重试' : '正在读取…'}</div>
-        : files.length ? files.map(file => <FileRow key={file.path} file={file} row={rowKey.commitFile(commit.sha, file.path)} cursor={cursor} select={() => select({ ...file, source: 'commit', rev: commit.sha })} />)
+        : files.length ? files.map(file => <FileRow key={file.path} file={file} row={rowKey.commitFile(commit.sha, file.path)} cursor={cursor}
+          select={() => select({ ...file, source: 'commit', rev: commit.sha })}
+          menu={(event) => menu(event, { ...file, source: 'commit', rev: commit.sha })} />)
         : <div className="git-note">没有文件改动</div>}
     </div>}
   </>;
@@ -347,13 +351,35 @@ function Repository(props: RepositoryProps) {
   // The commit whose files are expanded is independent of the row holding keyboard focus.
   const [expanded, setExpanded] = useState<string | null>(null);
   const [comparison, setComparison] = useState<Comparison | null>(null);
+  const [menu, setMenu] = useState<{ left: number; top: number; comparison: Comparison }>();
+  const page = useRef<HTMLElement>(null);
+  const body = useRef<HTMLDivElement>(null);
+  const menuElement = useRef<HTMLDivElement>(null);
+  const closeMenu = useCallback(() => {
+    const focused = document.activeElement;
+    setMenu(undefined);
+    if (focused && menuElement.current?.contains(focused)) {
+      body.current?.querySelector<HTMLElement>('.git-rail [data-cursor]')?.focus({ preventScroll: true });
+    }
+  }, []);
   const resetView = useCallback((firstCommit: string | null) => {
     setExpanded(firstCommit);
     setComparison(null);
-  }, []);
-  const page = useRef<HTMLElement>(null);
+    closeMenu();
+  }, [closeMenu]);
   const { overview, loading, error, refresh, loadOlder } = useRepository(props, resetView, page);
-  const body = useRef<HTMLDivElement>(null);
+  const openMenu = useCallback((event: MouseEvent<HTMLElement>, target: Comparison) => {
+    event.preventDefault();
+    setCursor(event.currentTarget.dataset.row!);
+    event.currentTarget.focus({ preventScroll: true });
+    const bounds = event.currentTarget.getBoundingClientRect();
+    const pointer = event.clientX !== 0 || event.clientY !== 0;
+    setMenu({
+      left: pointer ? event.clientX : bounds.left,
+      top: pointer ? event.clientY : bounds.bottom,
+      comparison: target,
+    });
+  }, []);
   const lastPane = useRef<'history' | 'patch'>('history');
   const drag = useRef<{ origin: number; width: number }>(undefined);
   const railMinimum = 180;
@@ -367,6 +393,44 @@ function Repository(props: RepositoryProps) {
     observer.observe(element);
     return () => observer.disconnect();
   }, [overview?.root]);
+  useLayoutEffect(() => {
+    const node = menuElement.current;
+    if (!menu || !node) return;
+    const gap = 8;
+    const left = Math.max(gap, Math.min(menu.left, window.innerWidth - node.offsetWidth - gap));
+    const top = Math.max(gap, Math.min(menu.top, window.innerHeight - node.offsetHeight - gap));
+    node.style.left = `${left}px`;
+    node.style.top = `${top}px`;
+    node.querySelector<HTMLElement>('[role="menuitem"]')?.focus({ preventScroll: true });
+  }, [menu]);
+  useEffect(() => {
+    if (!overview) closeMenu();
+  }, [overview, closeMenu]);
+  useEffect(() => {
+    if (!menu) return;
+    const close = () => setMenu(undefined);
+    const outside = (event: PointerEvent) => { if (!menuElement.current?.contains(event.target as Node)) closeMenu(); };
+    const focusOutside = (event: FocusEvent) => { if (!menuElement.current?.contains(event.target as Node)) close(); };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      closeMenu();
+    };
+    window.addEventListener('pointerdown', outside, true);
+    window.addEventListener('focusin', focusOutside);
+    window.addEventListener('keydown', escape);
+    window.addEventListener('blur', closeMenu);
+    window.addEventListener('resize', closeMenu);
+    document.addEventListener('scroll', closeMenu, true);
+    return () => {
+      window.removeEventListener('pointerdown', outside, true);
+      window.removeEventListener('focusin', focusOutside);
+      window.removeEventListener('keydown', escape);
+      window.removeEventListener('blur', closeMenu);
+      window.removeEventListener('resize', closeMenu);
+      document.removeEventListener('scroll', closeMenu, true);
+    };
+  }, [menu, closeMenu]);
   const clampWidth = (requested: number) => Math.round(Math.max(railMinimum, Math.min(railMaximum, requested)));
   const endReached = (event: UIEvent<HTMLElement>) => {
     const rail = event.currentTarget;
@@ -489,7 +553,7 @@ function Repository(props: RepositoryProps) {
       { keys: 'h', run: out },
       { keys: '<Left>', run: out },
     ], {
-      ignore: (event) => pressIn(event, '.git-divider, .git-diff') || (event.key === 'Enter' && pressIn(event, '.git-toolbar button')),
+      ignore: (event) => pressIn(event, '.git-divider, .git-diff, .git-menu') || (event.key === 'Enter' && pressIn(event, '.git-toolbar button')),
     });
     return () => { panel.removeEventListener('wangcai:shown', regain); panel.removeEventListener('focusin', notePane); unbind(); };
   }, [overview?.root, railShown]);
@@ -524,14 +588,15 @@ function Repository(props: RepositoryProps) {
               return files.length > 0 && <details key={stage} data-stage={stage} open={!folded.includes(stage)}
                 onToggle={(event) => foldTo(event.currentTarget, !event.currentTarget.open)}>
                 <summary data-row={row} data-cursor={cursor === row ? '' : undefined}>{label} <small>{files.length}</small></summary>
-                {files.map(file => <FileRow key={file.path} file={file} row={rowKey.change(stage, file.path)} cursor={cursor} select={() => show({ ...file, source: stage })} />)}
+                {files.map(file => <FileRow key={file.path} file={file} row={rowKey.change(stage, file.path)} cursor={cursor}
+                  select={() => show({ ...file, source: stage })} menu={(event) => openMenu(event, { ...file, source: stage })} />)}
               </details>;
             })}
             {overview.truncated && <div className="git-note">仅显示前 {changeLimit} 项改动</div>}
             <div className="git-gap" />
             <div className="git-history">
               {overview.commits.map(commit => <CommitRow key={`${overview.root}:${commit.sha}`} commit={commit} context={context} terminal={terminal} root={overview.root}
-                cursor={cursor} selected={expanded === commit.sha} toggle={() => setExpanded(current => current === commit.sha ? null : commit.sha)} select={show} />)}
+                cursor={cursor} selected={expanded === commit.sha} toggle={() => setExpanded(current => current === commit.sha ? null : commit.sha)} select={show} menu={openMenu} />)}
               {!overview.commits.length && <div className="git-note">暂无提交</div>}
             </div>
           </nav>
@@ -548,6 +613,36 @@ function Repository(props: RepositoryProps) {
             : <div className="git-note">选择文件查看改动</div>}
         </div>
       </div>}
+    {overview && menu && <div className="git-menu" role="menu" aria-label="文件操作" ref={menuElement}
+      onContextMenu={(event) => event.preventDefault()}
+      onKeyDown={(event) => {
+        const items = [...event.currentTarget.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+        const at = items.indexOf(document.activeElement as HTMLElement);
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          event.preventDefault();
+          const step = event.key === 'ArrowDown' ? 1 : -1;
+          items[(at + step + items.length) % items.length]?.focus();
+        } else if (event.key === 'Home' || event.key === 'End') {
+          event.preventDefault();
+          items[event.key === 'Home' ? 0 : items.length - 1]?.focus();
+        } else if (event.key === 'Tab') {
+          event.preventDefault();
+          closeMenu();
+        }
+      }}>
+      <button type="button" role="menuitem" onClick={() => {
+        const target = menu.comparison;
+        closeMenu();
+        setRailPeek(false);
+        void openInEditor(context, terminal.machine, absolute(overview.root, target.path));
+      }}>跳转文件</button>
+      <button type="button" role="menuitem" onClick={() => {
+        const target = menu.comparison;
+        closeMenu();
+        setRailPeek(false);
+        void openInEditor(context, terminal.machine, comparisonUri(overview.root, target, target.status === 'D'));
+      }}>跳转diff</button>
+    </div>}
   </section>;
 }
 

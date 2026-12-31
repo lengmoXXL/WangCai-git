@@ -517,6 +517,19 @@ test('A chosen file previews its change; gd opens the comparison and the button 
     await sectionFiles(page, '未暂存').filter({ hasText: 'app.ts' }).click();
     await page.getByRole('button', { name: '打开文件' }).click();
     await until(async () => { const click = await lastClick(page); return click && !click.path.startsWith('git://') && click.path.endsWith('/app.ts'); });
+    // Right-clicking a file row offers the same two jumps without opening its preview first.
+    await catchClicks(page);
+    const unstaged = sectionFiles(page, '未暂存').filter({ hasText: 'app.ts' });
+    await unstaged.click({ button: 'right' });
+    const menu = page.getByRole('menu', { name: '文件操作' });
+    await menu.waitFor();
+    assert.equal(await menu.getByRole('menuitem').allTextContents().then(items => items.join('|')), '跳转文件|跳转diff');
+    await menu.getByRole('menuitem', { name: '跳转文件', exact: true }).click();
+    await menu.waitFor({ state: 'detached' });
+    await until(async () => (await lastClick(page))?.path === file);
+    await sectionFiles(page, '已暂存').filter({ hasText: 'app.ts' }).click({ button: 'right' });
+    await page.getByRole('menuitem', { name: '跳转diff', exact: true }).click();
+    await until(async () => (await lastClick(page))?.path.endsWith('app.ts@HEAD~:index'));
   }));
 
 test('Ctrl+Shift+h slides a hidden list out, and choosing a file slides it back', { timeout: caseTimeout }, () => withGitApp('wangcai-git-peek',
