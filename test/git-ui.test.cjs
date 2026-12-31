@@ -469,6 +469,13 @@ test('The rail answers hjkl, folds sections and toggles commits', { timeout: cas
     assert.equal(await closedSections().count(), 0, 'l unfolds it again');
     await page.keyboard.press('j');
     assert.equal(await heldKey(page), 'change:unstaged:a.ts', 'j walks down into the section');
+    await catchClicks(page);
+    await page.keyboard.press('F');
+    await until(() => lastClick(page).then(click => click?.path === join(repo, 'a.ts')));
+    await catchClicks(page);
+    await page.keyboard.press('D');
+    await until(() => lastClick(page).then(click => click?.path === `git://${join(repo, 'a.ts')}@:index~:worktree`));
+    assert.equal((await lastClick(page)).line, undefined, 'the list opens the comparison without a line');
     // A commit row toggles its files where it stands, and h on one of those files closes the commit it hangs under.
     await page.keyboard.press('G');
     // The last row is a commit's file when its commit stands open; h closes that and leaves the keys on the commit row.
@@ -479,6 +486,10 @@ test('The rail answers hjkl, folds sections and toggles commits', { timeout: cas
     assert.ok(await page.evaluate(() => document.activeElement?.closest('.git-rail') !== null), 'l on a commit toggles its files without leaving the list for the patch');
     await page.keyboard.press('j');
     assert.match(await heldKey(page), /^commitfile:/, 'j walks into the commit files');
+    const initialSha = git('rev-list', '--max-parents=0', 'HEAD').trim();
+    await catchClicks(page);
+    await page.keyboard.press('D');
+    await until(() => lastClick(page).then(click => click?.path === `git://${join(repo, 'a.ts')}@${initialSha}^~${initialSha}`));
     await page.keyboard.press('h');
     await commitFiles(page).first().waitFor({ state: 'detached' });
     assert.match(await heldKey(page), /^commit:/, 'h on a file closes the commit and leaves the keys on its row');

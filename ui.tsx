@@ -71,11 +71,14 @@ const comparisonUri = (root: string, comparison: Comparison, deleted: boolean): 
   return `git://${path}@${pair}${old}`;
 };
 
-const FileRow = memo(function FileRow({ file, row, cursor, select, menu }: {
-  file: GitFile; row: string; cursor: string; select: () => void; menu: (event: MouseEvent<HTMLElement>) => void;
+const FileRow = memo(function FileRow({ file, row, cursor, source, rev, select, menu }: {
+  file: GitFile; row: string; cursor: string; source: Comparison['source']; rev?: string;
+  select: () => void; menu: (event: MouseEvent<HTMLElement>) => void;
 }) {
   const cut = file.path.lastIndexOf('/');
-  return <button className="git-file" data-row={row} data-path={file.path} data-cursor={cursor === row ? '' : undefined} title={file.oldPath ? `${file.oldPath} → ${file.path}` : file.path} onClick={select} onContextMenu={menu}>
+  return <button className="git-file" data-row={row} data-path={file.path} data-status={file.status} data-old-path={file.oldPath}
+    data-source={source} data-rev={rev} data-cursor={cursor === row ? '' : undefined}
+    title={file.oldPath ? `${file.oldPath} → ${file.path}` : file.path} onClick={select} onContextMenu={menu}>
     <span className={`git-status git-status-${file.status}`}>{file.status}</span>
     <span className="git-path">{cut < 0 ? file.path : <>
       <span className="git-dir">{file.path.slice(0, cut + 1)}</span><span>{file.path.slice(cut + 1)}</span>
@@ -135,6 +138,7 @@ const CommitRow = memo(function CommitRow({ commit, context, terminal, root, sel
     {selected && <div className="git-commit-files" data-commit={row}>
       {!files ? <div className="git-note">{error ? '读取失败，重新展开重试' : '正在读取…'}</div>
         : files.length ? files.map(file => <FileRow key={file.path} file={file} row={rowKey.commitFile(commit.sha, file.path)} cursor={cursor}
+          source="commit" rev={commit.sha}
           select={() => select({ ...file, source: 'commit', rev: commit.sha })}
           menu={(event) => menu(event, { ...file, source: 'commit', rev: commit.sha })} />)
         : <div className="git-note">没有文件改动</div>}
@@ -471,12 +475,24 @@ function Repository(props: RepositoryProps) {
       ? current : next);
     if (!railShownRef.current) requestAnimationFrame(focusPatch);
   }, [focusPatch]);
-  // leader gf opens the held file as a normal editable view rather than a comparison: the worktree file itself.
+  // leader gf and F open the held file as a normal editable view rather than a comparison: the worktree file itself.
   const openHeldFile = () => {
     const path = heldRow()?.dataset.path;
     if (!path || !overview) return;
     setRailPeek(false);
     void openInEditor(context, terminal.machine, absolute(overview.root, path));
+  };
+  // D opens the held file's comparison in the editor directly from the list.
+  const openHeldDiff = () => {
+    const row = heldRow();
+    if (!row || !overview) return;
+    const { path, source, status, rev } = row.dataset;
+    if (!path || !source) return;
+    const comparison: Comparison = source === 'commit'
+      ? { path, oldPath: row.dataset.oldPath, status: status!, source, rev: rev! }
+      : { path, oldPath: row.dataset.oldPath, status: status!, source: source as Stage };
+    setRailPeek(false);
+    void openInEditor(context, terminal.machine, comparisonUri(overview.root, comparison, comparison.status === 'D'));
   };
   const into = () => {
     const row = heldRow();
@@ -552,6 +568,8 @@ function Repository(props: RepositoryProps) {
       { keys: '<Enter>', run: into },
       { keys: 'h', run: out },
       { keys: '<Left>', run: out },
+      { keys: 'D', run: openHeldDiff },
+      { keys: 'F', run: openHeldFile },
     ], {
       ignore: (event) => pressIn(event, '.git-divider, .git-diff, .git-menu') || (event.key === 'Enter' && pressIn(event, '.git-toolbar button')),
     });
@@ -589,6 +607,7 @@ function Repository(props: RepositoryProps) {
                 onToggle={(event) => foldTo(event.currentTarget, !event.currentTarget.open)}>
                 <summary data-row={row} data-cursor={cursor === row ? '' : undefined}>{label} <small>{files.length}</small></summary>
                 {files.map(file => <FileRow key={file.path} file={file} row={rowKey.change(stage, file.path)} cursor={cursor}
+                  source={stage}
                   select={() => show({ ...file, source: stage })} menu={(event) => openMenu(event, { ...file, source: stage })} />)}
               </details>;
             })}
